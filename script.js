@@ -1,7 +1,7 @@
 
 // ==========================================
 // NEXORA AI - MOTOR BTC/USDT
-// Binance API - Sem Google Colab
+// Binance API - Versão com navegação
 // ==========================================
 
 const periodos = ["5M", "15M", "1H", "1D"];
@@ -26,7 +26,15 @@ let graficoNexora = null;
 let secaoHistorico = null;
 let carregando = false;
 
+let navegacaoManual = false;
+let arrastandoGrafico = false;
+let inicioArraste = 0;
+let limiteInicio = 0;
+let limiteFim = 0;
+
 const $ = id => document.getElementById(id);
+
+const FUSO = "America/Sao_Paulo";
 
 // ==========================================
 // STATUS
@@ -49,6 +57,13 @@ function formatarPreco(valor) {
     return Number(valor).toLocaleString("en-US", {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2
+    });
+}
+
+function formatarHorario(tempo) {
+    return new Date(tempo).toLocaleString("pt-BR", {
+        timeZone: FUSO,
+        hour12: false
     });
 }
 
@@ -186,10 +201,11 @@ function processarCandles(resposta) {
         c.banda_superior = bollinger[i]?.superior ?? null;
     });
 
-    const tendencia = analisarMercado(candles, {
-        mm20,
-        mm50
-    }, rsi);
+    const tendencia = analisarMercado(
+        candles,
+        { mm20, mm50 },
+        rsi
+    );
 
     const ultimo = candles[candles.length - 1];
 
@@ -208,16 +224,14 @@ function processarCandles(resposta) {
 }
 
 // ==========================================
-// CONEXÃO DIRETA COM A BINANCE
+// CONEXÃO BINANCE
 // ==========================================
 
 async function buscarPeriodo(periodo) {
-    const intervalo = intervalosBinance[periodo];
-
     const url = new URL(configuracao.api);
 
     url.searchParams.set("symbol", configuracao.simbolo);
-    url.searchParams.set("interval", intervalo);
+    url.searchParams.set("interval", intervalosBinance[periodo]);
     url.searchParams.set("limit", configuracao.quantidadeCandles);
 
     const resposta = await fetch(url.toString(), {
@@ -225,30 +239,26 @@ async function buscarPeriodo(periodo) {
     });
 
     if (!resposta.ok) {
-        throw new Error(
-            `Binance respondeu com erro ${resposta.status} em ${periodo}`
-        );
+        throw new Error(`Erro Binance ${resposta.status}`);
     }
 
     const dados = await resposta.json();
 
-    if (!Array.isArray(dados) || dados.length === 0) {
-        throw new Error(`Sem candles disponíveis em ${periodo}`);
+    if (!Array.isArray(dados) || !dados.length) {
+        throw new Error(`Sem candles em ${periodo}`);
     }
 
     return processarCandles(dados);
 }
 
 // ==========================================
-// BUSCAR TODOS OS PERÍODOS
+// CARREGAMENTO
 // ==========================================
 
 async function carregarDashboard() {
     if (carregando) return;
 
     carregando = true;
-
-    atualizarStatus("SINCRONIZANDO COM A BINANCE...");
 
     try {
         const resultados = await Promise.allSettled(
@@ -264,39 +274,40 @@ async function carregarDashboard() {
                 dadosDashboard.periodos[periodo] = resultado.value;
                 sucessos++;
             } else {
-                console.error(
-                    `Erro no período ${periodo}:`,
-                    resultado.reason
-                );
+                console.error(periodo, resultado.reason);
             }
         });
 
-        if (sucessos === 0) {
-            throw new Error("Não foi possível receber dados da Binance.");
+        if (!sucessos) {
+            throw new Error("Falha na conexão Binance");
         }
 
         atualizarTendencias();
 
-        const item = dadosDashboard.periodos[periodoAtual];
+        let item = dadosDashboard.periodos[periodoAtual];
 
-        if (item) {
-            atualizarInterface(item);
-        } else {
-            const primeiroDisponivel = periodos.find(
+        if (!item) {
+            const primeiro = periodos.find(
                 p => dadosDashboard.periodos[p]
             );
 
-            selecionarPeriodo(primeiroDisponivel);
+            selecionarPeriodo(primeiro);
+            item = dadosDashboard.periodos[primeiro];
+        } else {
+            atualizarInterface(item);
         }
 
         const ultimoCandle = item?.candles?.at(-1);
 
         const horario = ultimoCandle
-            ? new Date(ultimoCandle.tempo).toLocaleTimeString("pt-BR")
+            ? new Date(ultimoCandle.tempo).toLocaleTimeString(
+                "pt-BR",
+                { timeZone: FUSO }
+            )
             : "--:--:--";
 
         atualizarStatus(
-            `BINANCE CONECTADA · ${sucessos}/4 PERÍODOS · CANDLE ${horario}`,
+            `BINANCE CONECTADA · ${sucessos}/4 PERÍODOS · ${horario}`,
             sucessos === 4 ? "#16C784" : "#E5A000"
         );
 
@@ -351,7 +362,6 @@ function criarHistorico() {
                         <th>Volume</th>
                     </tr>
                 </thead>
-
                 <tbody id="historyBody"></tbody>
             </table>
         </div>
@@ -373,7 +383,7 @@ function atualizarHistorico(item) {
         const tr = document.createElement("tr");
 
         [
-            new Date(c.tempo).toLocaleString("pt-BR"),
+            formatarHorario(c.tempo),
             c.abertura,
             c.maxima,
             c.minima,
@@ -398,7 +408,7 @@ function atualizarHistorico(item) {
 }
 
 // ==========================================
-// DESENHO DOS CANDLES
+// CANDLES
 // ==========================================
 
 const candlesPlugin = {
@@ -432,15 +442,16 @@ const candlesPlugin = {
 
         candles.forEach((c, i) => {
             const valores = [
-                Number(c.abertura),
-                Number(c.fechamento),
-                Number(c.maxima),
-                Number(c.minima)
+                c.abertura,
+                c.fechamento,
+                c.maxima,
+                c.minima
             ];
 
             if (!valores.every(Number.isFinite)) return;
 
             const [ab, fe, ma, mi] = valores;
+
             const x = xs.getPixelForValue(i);
 
             const cor = fe >= ab ? "#16C784" : "#EA3943";
@@ -449,6 +460,11 @@ const candlesPlugin = {
             const yFe = ys.getPixelForValue(fe);
             const yMa = ys.getPixelForValue(ma);
             const yMi = ys.getPixelForValue(mi);
+
+            if (
+                x < area.left - 15 ||
+                x > area.right + 15
+            ) return;
 
             ctx.strokeStyle = cor;
             ctx.lineWidth = 1.5;
@@ -503,7 +519,142 @@ const candlesPlugin = {
 };
 
 // ==========================================
-// GRÁFICO
+// NAVEGAÇÃO DO GRÁFICO
+// ==========================================
+
+function configurarNavegacaoGrafico(canvas) {
+    canvas.style.cursor = "grab";
+
+    canvas.addEventListener("pointerdown", e => {
+        if (e.button !== 0) return;
+
+        arrastandoGrafico = true;
+        inicioArraste = e.clientX;
+
+        limiteInicio = graficoNexora.scales.x.min;
+        limiteFim = graficoNexora.scales.x.max;
+
+        navegacaoManual = true;
+
+        canvas.style.cursor = "grabbing";
+
+        canvas.setPointerCapture(e.pointerId);
+    });
+
+    canvas.addEventListener("pointermove", e => {
+        if (!arrastandoGrafico || !graficoNexora) return;
+
+        const escala = graficoNexora.scales.x;
+
+        const quantidade = escala.width;
+
+        if (!quantidade) return;
+
+        const larguraVisivel = limiteFim - limiteInicio;
+
+        const deslocamento =
+            (e.clientX - inicioArraste) /
+            quantidade * larguraVisivel;
+
+        let inicio = limiteInicio - deslocamento;
+        let fim = limiteFim - deslocamento;
+
+        const maximo = configuracao.quantidadeCandles - 1;
+
+        if (inicio < 0) {
+            fim -= inicio;
+            inicio = 0;
+        }
+
+        if (fim > maximo) {
+            inicio -= fim - maximo;
+            fim = maximo;
+        }
+
+        inicio = Math.max(0, inicio);
+
+        graficoNexora.options.scales.x.min = inicio;
+        graficoNexora.options.scales.x.max = fim;
+
+        graficoNexora.update("none");
+    });
+
+    function finalizarArraste() {
+        arrastandoGrafico = false;
+        canvas.style.cursor = "grab";
+    }
+
+    canvas.addEventListener("pointerup", finalizarArraste);
+    canvas.addEventListener("pointercancel", finalizarArraste);
+
+    canvas.addEventListener("wheel", e => {
+        if (!graficoNexora) return;
+
+        e.preventDefault();
+
+        const escala = graficoNexora.scales.x;
+
+        let inicio = escala.min;
+        let fim = escala.max;
+
+        const centro = escala.getValueForPixel(e.offsetX);
+
+        const fator = e.deltaY < 0 ? 0.8 : 1.25;
+
+        let largura = (fim - inicio) * fator;
+
+        largura = Math.max(10, Math.min(149, largura));
+
+        const proporcao =
+            (centro - inicio) / (fim - inicio);
+
+        inicio = centro - largura * proporcao;
+        fim = inicio + largura;
+
+        const maximo = configuracao.quantidadeCandles - 1;
+
+        if (inicio < 0) {
+            fim -= inicio;
+            inicio = 0;
+        }
+
+        if (fim > maximo) {
+            inicio -= fim - maximo;
+            fim = maximo;
+        }
+
+        graficoNexora.options.scales.x.min = inicio;
+        graficoNexora.options.scales.x.max = fim;
+
+        navegacaoManual = true;
+
+        graficoNexora.update("none");
+
+    }, { passive: false });
+}
+
+// ==========================================
+// VOLTAR AO PRESENTE
+// ==========================================
+
+function voltarAoPresente() {
+    if (!graficoNexora) return;
+
+    const quantidade = graficoNexora.data.labels.length;
+
+    navegacaoManual = false;
+
+    graficoNexora.options.scales.x.min =
+        Math.max(0, quantidade - 80);
+
+    graficoNexora.options.scales.x.max =
+        quantidade - 1;
+
+    graficoNexora.update("none");
+}
+
+// ==========================================
+// GRÁFICO PRINCIPAL
 // ==========================================
 
 function montarGrafico(item) {
@@ -519,6 +670,7 @@ function montarGrafico(item) {
 
     const labels = candles.map(c =>
         new Date(c.tempo).toLocaleTimeString("pt-BR", {
+            timeZone: FUSO,
             hour: "2-digit",
             minute: "2-digit"
         })
@@ -528,9 +680,23 @@ function montarGrafico(item) {
     const medias = candles.map(c => c.mm20);
 
     if (graficoNexora) {
+        let inicio = graficoNexora.scales.x.min;
+        let fim = graficoNexora.scales.x.max;
+
         graficoNexora.data.labels = labels;
         graficoNexora.data.datasets[0].data = fechamentos;
         graficoNexora.data.datasets[1].data = medias;
+
+        if (!navegacaoManual) {
+            inicio = Math.max(0, candles.length - 80);
+            fim = candles.length - 1;
+        } else {
+            inicio = Math.max(0, Math.min(inicio, candles.length - 2));
+            fim = Math.max(inicio + 1, Math.min(fim, candles.length - 1));
+        }
+
+        graficoNexora.options.scales.x.min = inicio;
+        graficoNexora.options.scales.x.max = fim;
 
         graficoNexora.update("none");
         return;
@@ -549,19 +715,14 @@ function montarGrafico(item) {
             datasets: [
                 {
                     label: "BTC/USDT",
-
                     data: fechamentos,
-
                     borderColor: "transparent",
                     pointRadius: 0,
                     borderWidth: 0
                 },
-
                 {
                     label: "Média móvel 20",
-
                     data: medias,
-
                     borderColor: "#F5A623",
                     borderWidth: 1.5,
                     pointRadius: 0,
@@ -579,6 +740,9 @@ function montarGrafico(item) {
 
             scales: {
                 x: {
+                    min: Math.max(0, candles.length - 80),
+                    max: candles.length - 1,
+
                     ticks: {
                         color: "#9CAABD",
                         maxTicksLimit: 8
@@ -609,6 +773,31 @@ function montarGrafico(item) {
             }
         }
     });
+
+    configurarNavegacaoGrafico(canvas);
+
+    // Botão de retorno ao presente
+    if (!document.getElementById("nexora-present")) {
+        const botao = document.createElement("button");
+
+        botao.id = "nexora-present";
+        botao.textContent = "↻ Voltar aos candles recentes";
+
+        botao.style.cssText = `
+            padding: 9px 14px;
+            margin: 8px 0;
+            border: 1px solid #00d6c9;
+            border-radius: 7px;
+            background: #172638;
+            color: #00d6c9;
+            cursor: pointer;
+            font-weight: bold;
+        `;
+
+        botao.onclick = voltarAoPresente;
+
+        canvas.parentElement?.appendChild(botao);
+    }
 }
 
 // ==========================================
@@ -687,15 +876,9 @@ function atualizarAnalise(item) {
 
     box.innerHTML = `
         <h2>Análise NEXORA AI</h2>
-
-        <h3 style="color:${cor}">
-            ${t.seta} ${t.direcao}
-        </h3>
-
+        <h3 style="color:${cor}">${t.seta} ${t.direcao}</h3>
         <p>Classificação técnica do período ${periodoAtual}.</p>
-
         <p>Pontuação técnica: ${t.pontuacao}</p>
-
         <p>RSI: ${t.rsi}</p>
 
         <div class="notice">
@@ -706,7 +889,7 @@ function atualizarAnalise(item) {
 }
 
 // ==========================================
-// ATUALIZAÇÃO DA INTERFACE
+// INTERFACE
 // ==========================================
 
 function atualizarInterface(item) {
@@ -718,12 +901,12 @@ function atualizarInterface(item) {
 }
 
 function selecionarPeriodo(p) {
-    if (!dadosDashboard.periodos?.[p]) {
-        console.warn("Período indisponível:", p);
-        return;
-    }
+    if (!dadosDashboard.periodos?.[p]) return;
 
     periodoAtual = p;
+
+    // Cada período começa mostrando os candles recentes
+    navegacaoManual = false;
 
     atualizarInterface(dadosDashboard.periodos[p]);
 
@@ -745,10 +928,12 @@ function configurarBotoesPeriodo() {
 
     seletor.className = "period-selector";
 
-    seletor.style.display = "flex";
-    seletor.style.gap = "7px";
-    seletor.style.flexWrap = "wrap";
-    seletor.style.margin = "12px 0";
+    seletor.style.cssText = `
+        display:flex;
+        gap:7px;
+        flex-wrap:wrap;
+        margin:12px 0;
+    `;
 
     periodos.forEach(p => {
         const botao = document.createElement("button");
@@ -758,13 +943,15 @@ function configurarBotoesPeriodo() {
         botao.dataset.period = p;
         botao.className = "period-btn";
 
-        botao.style.padding = "9px 16px";
-        botao.style.borderRadius = "7px";
-        botao.style.border = "1px solid #263447";
-        botao.style.background = "#172638";
-        botao.style.color = "#9CAABD";
-        botao.style.cursor = "pointer";
-        botao.style.fontWeight = "bold";
+        botao.style.cssText = `
+            padding:9px 16px;
+            border-radius:7px;
+            border:1px solid #263447;
+            background:#172638;
+            color:#9CAABD;
+            cursor:pointer;
+            font-weight:bold;
+        `;
 
         botao.addEventListener("click", () => {
             selecionarPeriodo(p);
@@ -839,14 +1026,20 @@ function configurarCartoesPeriodo() {
 }
 
 // ==========================================
-// RELÓGIO
+// RELÓGIO BRASÍLIA
 // ==========================================
 
 function updateClock() {
     const clock = $("clock");
 
     if (clock) {
-        clock.textContent = new Date().toLocaleTimeString("pt-BR");
+        clock.textContent = new Date().toLocaleTimeString(
+            "pt-BR",
+            {
+                timeZone: FUSO,
+                hour12: false
+            }
+        );
     }
 }
 
