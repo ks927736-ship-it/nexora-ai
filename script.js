@@ -12,7 +12,7 @@ const configuracao = {
     quantidadeCandles: 150,
     api: "https://api.binance.com/api/v3/klines",
     websocket: "wss://stream.binance.com:9443/stream?streams=",
-    espacoFuturo: 12
+    espacoFuturo: 24
 };
 
 const intervalosBinance = {
@@ -137,7 +137,7 @@ function calcularBollinger(valores, periodo = 20) {
 }
 
 // ==========================================
-// MOTOR DE SINAIS
+// MOTOR DE SINAIS - VERSÃO AJUSTADA
 // ==========================================
 
 function calcularSinais(candles) {
@@ -145,10 +145,8 @@ function calcularSinais(candles) {
 
     for (let i = 0; i < candles.length; i++) {
         const c = candles[i];
-        const anterior = candles[i - 1];
 
         if (
-            !anterior ||
             c.mm9 == null ||
             c.mm20 == null ||
             c.mm50 == null ||
@@ -163,8 +161,8 @@ function calcularSinais(candles) {
         let venda = 0;
 
         // Médias móveis
-        if (c.mm9 > c.mm20) compra++;
-        if (c.mm9 < c.mm20) venda++;
+        if (c.mm9 > c.mm20) compra += 2;
+        if (c.mm9 < c.mm20) venda += 2;
 
         if (c.mm20 > c.mm50) compra++;
         if (c.mm20 < c.mm50) venda++;
@@ -177,44 +175,31 @@ function calcularSinais(candles) {
         if (c.fechamento < c.mm20) venda++;
 
         // RSI
-        if (c.rsi >= 55 && c.rsi <= 70) compra++;
-        if (c.rsi <= 45 && c.rsi >= 30) venda++;
+        if (c.rsi > 50 && c.rsi < 75) compra++;
+        if (c.rsi < 50 && c.rsi > 25) venda++;
 
         // Bandas de Bollinger
         if (
             c.banda_inferior != null &&
-            c.fechamento > c.banda_inferior &&
-            anterior.fechamento <= anterior.banda_inferior
+            c.fechamento > c.banda_inferior
         ) compra++;
 
         if (
             c.banda_superior != null &&
-            c.fechamento < c.banda_superior &&
-            anterior.fechamento >= anterior.banda_superior
+            c.fechamento < c.banda_superior
         ) venda++;
 
-        // Confirmação pelo candle
+        // Direção do candle
         if (c.fechamento > c.abertura) compra++;
         if (c.fechamento < c.abertura) venda++;
 
         let tipo = null;
 
-        // Exige vantagem mínima entre os lados
-        if (compra >= 4 && compra - venda >= 2) {
+        // Pontuação menos restritiva
+        if (compra >= 4 && compra > venda) {
             tipo = "COMPRA";
-        } else if (venda >= 4 && venda - compra >= 2) {
+        } else if (venda >= 4 && venda > compra) {
             tipo = "VENDA";
-        }
-
-        // Evita excesso de setas consecutivas
-        if (tipo) {
-            const ultimoSinal = sinais
-                .slice(Math.max(0, i - 4), i)
-                .findLast?.(s => s != null);
-
-            if (ultimoSinal === tipo) {
-                tipo = null;
-            }
         }
 
         sinais.push(tipo);
@@ -248,9 +233,11 @@ function analisarMercado(candles, medias, rsi) {
 
     if (mm20 != null) pontos += ultimo.fechamento > mm20 ? 1 : -1;
     if (mm50 != null) pontos += ultimo.fechamento > mm50 ? 1 : -1;
+
     if (mm9 != null && mm20 != null) {
         pontos += mm9 > mm20 ? 1 : -1;
     }
+
     if (mm50 != null && mm72 != null) {
         pontos += mm50 > mm72 ? 1 : -1;
     }
@@ -275,7 +262,7 @@ function analisarMercado(candles, medias, rsi) {
 }
 
 // ==========================================
-// PROJEÇÃO MATEMÁTICA
+// PROJEÇÃO MATEMÁTICA CORRIGIDA
 // ==========================================
 
 function calcularProjecao(candles) {
@@ -302,7 +289,7 @@ function calcularProjecao(candles) {
     if (!denominador) return null;
 
     const inclinacao = numerador / denominador;
-    const ultimo = candles.at(-1).fechamento;
+    const ultimo = valores.at(-1);
 
     const variacao = (inclinacao * 6) / ultimo * 100;
 
@@ -314,7 +301,7 @@ function calcularProjecao(candles) {
     const previsao = [];
 
     for (let i = 1; i <= 6; i++) {
-        previsao.push(ultimo + inclinacao * (n - 1 + i));
+        previsao.push(ultimo + inclinacao * i);
     }
 
     return {
@@ -640,6 +627,7 @@ const candlesPlugin = {
             // SETAS DE COMPRA E VENDA
             if (c.sinal) {
                 const compra = c.sinal === "COMPRA";
+
                 const y = compra
                     ? ys.getPixelForValue(c.minima) + 19
                     : ys.getPixelForValue(c.maxima) - 19;
@@ -773,6 +761,8 @@ function montarGrafico(item) {
 
             scales: {
                 x: {
+                    type: "category",
+                    offset: false,
                     min: Math.max(0, n - 80),
                     max: n + espaco - 1,
 
@@ -960,9 +950,9 @@ function atualizarAnalise(item) {
         </p>
 
         <div class="notice">
-            Projeção baseada em regressão linear histórica.
-            Sinais são indicadores experimentais, não recomendações
-            de operação nem garantias de resultado.
+            Sinais e projeções são análises matemáticas experimentais.
+            Podem mudar enquanto o candle está aberto e não representam
+            recomendações de operação ou garantia de resultado.
         </div>
     `;
 }
