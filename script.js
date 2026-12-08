@@ -1,16 +1,16 @@
 
 // ==========================================
-// NEXORA AI - MOTOR BTC/USDT
-// Binance API - Versão com navegação
+// NEXORA AI - BTC/USDT EM TEMPO REAL
+// Binance REST + WebSocket
 // ==========================================
 
 const periodos = ["5M", "15M", "1H", "1D"];
 
 const configuracao = {
     simbolo: "BTCUSDT",
-    intervaloAtualizacao: 15000,
     quantidadeCandles: 150,
-    api: "https://api.binance.com/api/v3/klines"
+    api: "https://api.binance.com/api/v3/klines",
+    websocket: "wss://stream.binance.com:9443/stream?streams="
 };
 
 const intervalosBinance = {
@@ -20,24 +20,21 @@ const intervalosBinance = {
     "1D": "1d"
 };
 
-let periodoAtual = "5M";
-let dadosDashboard = { periodos: {} };
-let graficoNexora = null;
-let secaoHistorico = null;
-let carregando = false;
-
-let navegacaoManual = false;
-let arrastandoGrafico = false;
-let inicioArraste = 0;
-let limiteInicio = 0;
-let limiteFim = 0;
-
 const $ = id => document.getElementById(id);
-
 const FUSO = "America/Sao_Paulo";
 
+let periodoAtual = "5M";
+let dadosDashboard = { periodos: {} };
+let dadosBrutos = {};
+let graficoNexora = null;
+let secaoHistorico = null;
+let conexaoWS = null;
+let reconexaoTimer = null;
+let intervaloReconexao = 2000;
+let carregando = false;
+
 // ==========================================
-// STATUS
+// STATUS E FORMATAÇÃO
 // ==========================================
 
 function atualizarStatus(mensagem, cor = "#00d6c9") {
@@ -67,8 +64,22 @@ function formatarHorario(tempo) {
     });
 }
 
+function atualizarRelogio() {
+    const clock = $("clock");
+
+    if (clock) {
+        clock.textContent = new Date().toLocaleTimeString(
+            "pt-BR",
+            {
+                timeZone: FUSO,
+                hour12: false
+            }
+        );
+    }
+}
+
 // ==========================================
-// INDICADORES MATEMÁTICOS
+// INDICADORES
 // ==========================================
 
 function calcularMedia(valores, periodo) {
@@ -111,7 +122,6 @@ function calcularBollinger(valores, periodo = 20) {
         if (i < periodo - 1) return null;
 
         const fatia = valores.slice(i - periodo + 1, i + 1);
-
         const media = fatia.reduce((a, b) => a + b, 0) / periodo;
 
         const variancia = fatia.reduce(
@@ -129,10 +139,19 @@ function calcularBollinger(valores, periodo = 20) {
 }
 
 // ==========================================
-// ANÁLISE ESTATÍSTICA
+// CLASSIFICAÇÃO DESCRITIVA
 // ==========================================
 
 function analisarMercado(candles, medias, rsi) {
+    if (!candles.length) {
+        return {
+            direcao: "AGUARDANDO",
+            seta: "↔",
+            pontuacao: "N/D",
+            rsi: "N/D"
+        };
+    }
+
     const ultimo = candles[candles.length - 1];
     const mm20 = medias.mm20.at(-1);
     const mm50 = medias.mm50.at(-1);
@@ -140,11 +159,13 @@ function analisarMercado(candles, medias, rsi) {
 
     let pontos = 0;
 
-    if (mm20 != null && ultimo.fechamento > mm20) pontos++;
-    else if (mm20 != null) pontos--;
+    if (mm20 != null) {
+        pontos += ultimo.fechamento > mm20 ? 1 : -1;
+    }
 
-    if (mm50 != null && ultimo.fechamento > mm50) pontos++;
-    else if (mm50 != null) pontos--;
+    if (mm50 != null) {
+        pontos += ultimo.fechamento > mm50 ? 1 : -1;
+    }
 
     if (mm20 != null && mm50 != null) {
         if (mm20 > mm50) pontos++;
@@ -171,7 +192,7 @@ function analisarMercado(candles, medias, rsi) {
 }
 
 // ==========================================
-// PROCESSAMENTO DOS CANDLES
+// PROCESSAMENTO DOS DADOS
 // ==========================================
 
 function processarCandles(resposta) {
@@ -207,24 +228,23 @@ function processarCandles(resposta) {
         rsi
     );
 
-    const ultimo = candles[candles.length - 1];
+    const ultimo = candles.at(-1);
 
     return {
         candles,
         tendencia,
-
         indicadores: {
-            rsi: ultimo.rsi,
-            mm20: ultimo.mm20,
-            mm50: ultimo.mm50,
-            banda_inferior: ultimo.banda_inferior,
-            banda_superior: ultimo.banda_superior
+            rsi: ultimo?.rsi,
+            mm20: ultimo?.mm20,
+            mm50: ultimo?.mm50,
+            banda_inferior: ultimo?.banda_inferior,
+            banda_superior: ultimo?.banda_superior
         }
     };
 }
 
 // ==========================================
-// CONEXÃO BINANCE
+// HISTÓRICO INICIAL - BINANCE
 // ==========================================
 
 async function buscarPeriodo(periodo) {
@@ -245,14 +265,151 @@ async function buscarPeriodo(periodo) {
     const dados = await resposta.json();
 
     if (!Array.isArray(dados) || !dados.length) {
-        throw new Error(`Sem candles em ${periodo}`);
+        throw new Error(`Sem dados em ${periodo}`);
     }
+
+    dadosBrutos[periodo] = dados;
 
     return processarCandles(dados);
 }
 
 // ==========================================
-// CARREGAMENTO
+// WEBSOCKET - ATUALIZAÇÃO AO VIVO
+// ==========================================
+
+function conectarWebSocket() {
+    if (
+        conexaoWS &&
+        (
+            conexaoWS.readyState === WebSocket.OPEN ||
+            conexaoWS.readyState === WebSocket.CONNECTING
+        )
+    ) {
+        return;
+    }
+
+    const streams = periodos.map(p =>
+        `btcusdt@kline_${intervalosBinance[p]}`
+    ).join("/");
+
+    const url = configuracao.websocket + streams;
+
+    atualizarStatus("CONECTANDO AO MERCADO...", "#E5A000");
+
+    conexaoWS = new WebSocket(url);
+
+    conexaoWS.onopen = () => {
+        intervaloReconexao = 2000;
+
+        atualizarStatus(
+            "BINANCE AO VIVO · WEBSOCKET CONECTADO",
+            "#16C784"
+        );
+
+        console.log("NEXORA: WebSocket conectado.");
+    };
+
+    conexaoWS.onmessage = evento => {
+        try {
+            const mensagem = JSON.parse(evento.data);
+            const dados = mensagem.data;
+
+            if (!dados || !dados.k) return;
+
+            const k = dados.k;
+
+            const periodo = Object.keys(intervalosBinance).find(
+                p => intervalosBinance[p] === k.i
+            );
+
+            if (!periodo) return;
+
+            const novoCandle = [
+                Number(k.t),
+                k.o,
+                k.h,
+                k.l,
+                k.c,
+                k.v,
+                Number(k.T),
+                k.q,
+                Number(k.n),
+                k.V,
+                k.Q,
+                "0"
+            ];
+
+            if (!dadosBrutos[periodo]) {
+                dadosBrutos[periodo] = [];
+            }
+
+            const lista = dadosBrutos[periodo];
+
+            const ultimo = lista.at(-1);
+
+            if (ultimo && Number(ultimo[0]) === Number(k.t)) {
+                // Atualiza o candle que ainda está em formação
+                lista[lista.length - 1] = novoCandle;
+            } else {
+                // Começou um novo candle
+                lista.push(novoCandle);
+            }
+
+            while (
+                lista.length > configuracao.quantidadeCandles
+            ) {
+                lista.shift();
+            }
+
+            dadosDashboard.periodos[periodo] =
+                processarCandles(lista);
+
+            if (periodo === periodoAtual) {
+                atualizarInterface(dadosDashboard.periodos[periodo]);
+            }
+
+            atualizarTendencias();
+
+            atualizarStatus(
+                `MERCADO AO VIVO · ${new Date().toLocaleTimeString(
+                    "pt-BR",
+                    { timeZone: FUSO, hour12: false }
+                )}`,
+                "#16C784"
+            );
+
+        } catch (erro) {
+            console.error("Erro ao processar WebSocket:", erro);
+        }
+    };
+
+    conexaoWS.onerror = erro => {
+        console.error("Erro WebSocket:", erro);
+    };
+
+    conexaoWS.onclose = () => {
+        atualizarStatus(
+            "CONEXÃO INTERROMPIDA · RECONEXÃO",
+            "#E5A000"
+        );
+
+        if (reconexaoTimer) {
+            clearTimeout(reconexaoTimer);
+        }
+
+        reconexaoTimer = setTimeout(() => {
+            conectarWebSocket();
+        }, intervaloReconexao);
+
+        intervaloReconexao = Math.min(
+            intervaloReconexao * 2,
+            30000
+        );
+    };
+}
+
+// ==========================================
+// CARREGAMENTO INICIAL
 // ==========================================
 
 async function carregarDashboard() {
@@ -279,37 +436,22 @@ async function carregarDashboard() {
         });
 
         if (!sucessos) {
-            throw new Error("Falha na conexão Binance");
+            throw new Error("Falha ao carregar dados Binance");
         }
 
         atualizarTendencias();
 
-        let item = dadosDashboard.periodos[periodoAtual];
-
-        if (!item) {
+        if (!dadosDashboard.periodos[periodoAtual]) {
             const primeiro = periodos.find(
                 p => dadosDashboard.periodos[p]
             );
 
             selecionarPeriodo(primeiro);
-            item = dadosDashboard.periodos[primeiro];
         } else {
-            atualizarInterface(item);
+            atualizarInterface(
+                dadosDashboard.periodos[periodoAtual]
+            );
         }
-
-        const ultimoCandle = item?.candles?.at(-1);
-
-        const horario = ultimoCandle
-            ? new Date(ultimoCandle.tempo).toLocaleTimeString(
-                "pt-BR",
-                { timeZone: FUSO }
-            )
-            : "--:--:--";
-
-        atualizarStatus(
-            `BINANCE CONECTADA · ${sucessos}/4 PERÍODOS · ${horario}`,
-            sucessos === 4 ? "#16C784" : "#E5A000"
-        );
 
         const motor = document.querySelector(
             ".cards .card:nth-child(3)"
@@ -323,17 +465,227 @@ async function carregarDashboard() {
             if (p) p.textContent = "Binance BTC/USDT";
         }
 
+        conectarWebSocket();
+
+        if (sucessos < 4) {
+            atualizarStatus(
+                `DADOS PARCIAIS · ${sucessos}/4 PERÍODOS`,
+                "#E5A000"
+            );
+        }
+
     } catch (erro) {
         console.error("Erro NEXORA:", erro);
 
         atualizarStatus(
-            "ERRO NA CONEXÃO · TENTANDO NOVAMENTE",
+            "ERRO AO CARREGAR HISTÓRICO",
             "#EA3943"
         );
 
     } finally {
         carregando = false;
     }
+}
+
+// ==========================================
+// DESENHO DOS CANDLES
+// ==========================================
+
+const candlesPlugin = {
+    id: "nexoraCandles",
+
+    afterDraw(chart) {
+        const item = dadosDashboard.periodos?.[periodoAtual];
+
+        if (!item?.candles) return;
+
+        const candles = item.candles;
+        const ctx = chart.ctx;
+        const xs = chart.scales.x;
+        const ys = chart.scales.y;
+
+        if (!xs || !ys || !chart.chartArea) return;
+
+        const area = chart.chartArea;
+
+        const largura = Math.max(
+            2,
+            Math.min(12, area.width / 80 * 0.65)
+        );
+
+        ctx.save();
+
+        candles.forEach((c, i) => {
+            const x = xs.getPixelForValue(i);
+
+            if (x < area.left - 15 || x > area.right + 15) {
+                return;
+            }
+
+            const cor = c.fechamento >= c.abertura
+                ? "#16C784"
+                : "#EA3943";
+
+            const yAb = ys.getPixelForValue(c.abertura);
+            const yFe = ys.getPixelForValue(c.fechamento);
+            const yMa = ys.getPixelForValue(c.maxima);
+            const yMi = ys.getPixelForValue(c.minima);
+
+            ctx.strokeStyle = cor;
+            ctx.lineWidth = 1.5;
+
+            // Pavio
+            ctx.beginPath();
+            ctx.moveTo(x, yMa);
+            ctx.lineTo(x, yMi);
+            ctx.stroke();
+
+            // Corpo
+            ctx.fillStyle = cor;
+
+            ctx.fillRect(
+                x - largura / 2,
+                Math.min(yAb, yFe),
+                largura,
+                Math.max(1, Math.abs(yAb - yFe))
+            );
+        });
+
+        ctx.restore();
+    }
+};
+
+// ==========================================
+// GRÁFICO PRINCIPAL
+// ==========================================
+
+function montarGrafico(item) {
+    const candles = item?.candles;
+    const canvas = $("marketChart");
+
+    if (!canvas || !candles?.length) return;
+
+    if (typeof Chart === "undefined") {
+        atualizarStatus("CHART.JS INDISPONÍVEL", "#EA3943");
+        return;
+    }
+
+    const labels = candles.map(c =>
+        new Date(c.tempo).toLocaleTimeString("pt-BR", {
+            timeZone: FUSO,
+            hour: "2-digit",
+            minute: "2-digit"
+        })
+    );
+
+    const fechamentos = candles.map(c => c.fechamento);
+    const medias = candles.map(c => c.mm20);
+    const maximas = candles.map(c => c.maxima);
+    const minimas = candles.map(c => c.minima);
+
+    if (graficoNexora) {
+        graficoNexora.data.labels = labels;
+        graficoNexora.data.datasets[0].data = fechamentos;
+        graficoNexora.data.datasets[1].data = medias;
+        graficoNexora.data.datasets[2].data = maximas;
+        graficoNexora.data.datasets[3].data = minimas;
+
+        graficoNexora.update("none");
+        return;
+    }
+
+    if (canvas.parentElement) {
+        canvas.parentElement.style.height = "450px";
+    }
+
+    graficoNexora = new Chart(canvas, {
+        type: "line",
+
+        data: {
+            labels,
+
+            datasets: [
+                {
+                    label: "BTC/USDT",
+                    data: fechamentos,
+                    borderColor: "transparent",
+                    pointRadius: 0,
+                    borderWidth: 0
+                },
+                {
+                    label: "Média móvel 20",
+                    data: medias,
+                    borderColor: "#F5A623",
+                    borderWidth: 1.5,
+                    pointRadius: 0,
+                    spanGaps: true
+                },
+                {
+                    label: "Máxima",
+                    data: maximas,
+                    borderColor: "transparent",
+                    pointRadius: 0,
+                    borderWidth: 0
+                },
+                {
+                    label: "Mínima",
+                    data: minimas,
+                    borderColor: "transparent",
+                    pointRadius: 0,
+                    borderWidth: 0
+                }
+            ]
+        },
+
+        plugins: [candlesPlugin],
+
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+
+            interaction: {
+                intersect: false,
+                mode: "index"
+            },
+
+            scales: {
+                x: {
+                    min: Math.max(0, candles.length - 80),
+                    max: candles.length - 1,
+
+                    ticks: {
+                        color: "#9CAABD",
+                        maxTicksLimit: 8
+                    },
+
+                    grid: {
+                        color: "#263447"
+                    }
+                },
+
+                y: {
+                    ticks: {
+                        color: "#9CAABD"
+                    },
+
+                    grid: {
+                        color: "#263447"
+                    }
+                }
+            },
+
+            plugins: {
+                legend: {
+                    labels: {
+                        color: "#FFFFFF",
+                        filter: item => item.text !== "Máxima" &&
+                                        item.text !== "Mínima"
+                    }
+                }
+            }
+        }
+    });
 }
 
 // ==========================================
@@ -349,7 +701,6 @@ function criarHistorico() {
 
     secaoHistorico.innerHTML = `
         <h2>Histórico de mercado BTC/USDT</h2>
-
         <div style="overflow-x:auto">
             <table style="width:100%">
                 <thead>
@@ -408,400 +759,66 @@ function atualizarHistorico(item) {
 }
 
 // ==========================================
-// CANDLES
+// INDICADORES NA TELA
 // ==========================================
 
-const candlesPlugin = {
-    id: "nexoraCandles",
+function atualizarIndicadores(item) {
+    const indicadores = document.querySelectorAll(".indicator");
+    const dados = item?.indicadores || {};
 
-    afterDraw(chart) {
-        const item = dadosDashboard.periodos?.[periodoAtual];
+    const valores = [
+        dados.rsi,
+        dados.mm20,
+        dados.banda_inferior != null &&
+        dados.banda_superior != null
+            ? `${formatarPreco(dados.banda_inferior)} – ${formatarPreco(dados.banda_superior)}`
+            : null
+    ];
 
-        if (!item?.candles) return;
+    indicadores.forEach((el, i) => {
+        const strong = el.querySelector("strong");
+        if (!strong) return;
 
-        const candles = item.candles;
-        const ctx = chart.ctx;
-        const xs = chart.scales.x;
-        const ys = chart.scales.y;
+        const v = valores[i];
 
-        if (!xs || !ys || !chart.chartArea) return;
-
-        const area = chart.chartArea;
-
-        const largura = Math.max(
-            2,
-            Math.min(
-                12,
-                (area.right - area.left) / candles.length * 0.65
-            )
-        );
-
-        ctx.save();
-
-        let tendenciaAnterior = null;
-
-        candles.forEach((c, i) => {
-            const valores = [
-                c.abertura,
-                c.fechamento,
-                c.maxima,
-                c.minima
-            ];
-
-            if (!valores.every(Number.isFinite)) return;
-
-            const [ab, fe, ma, mi] = valores;
-
-            const x = xs.getPixelForValue(i);
-
-            const cor = fe >= ab ? "#16C784" : "#EA3943";
-
-            const yAb = ys.getPixelForValue(ab);
-            const yFe = ys.getPixelForValue(fe);
-            const yMa = ys.getPixelForValue(ma);
-            const yMi = ys.getPixelForValue(mi);
-
-            if (
-                x < area.left - 15 ||
-                x > area.right + 15
-            ) return;
-
-            ctx.strokeStyle = cor;
-            ctx.lineWidth = 1.5;
-
-            ctx.beginPath();
-            ctx.moveTo(x, yMa);
-            ctx.lineTo(x, yMi);
-            ctx.stroke();
-
-            ctx.fillStyle = cor;
-
-            ctx.fillRect(
-                x - largura / 2,
-                Math.min(yAb, yFe),
-                largura,
-                Math.max(1, Math.abs(yAb - yFe))
-            );
-
-            if (c.mm20 == null) return;
-
-            const mm = Number(c.mm20);
-
-            if (!Number.isFinite(mm)) return;
-
-            const direcao = fe > mm ? "ALTA" :
-                fe < mm ? "BAIXA" : null;
-
-            if (
-                direcao &&
-                tendenciaAnterior &&
-                direcao !== tendenciaAnterior
-            ) {
-                ctx.fillStyle = direcao === "ALTA"
-                    ? "#16C784"
-                    : "#EA3943";
-
-                ctx.font = "bold 18px Arial";
-                ctx.textAlign = "center";
-
-                ctx.fillText(
-                    direcao === "ALTA" ? "▲" : "▼",
-                    x,
-                    direcao === "ALTA" ? yMi + 18 : yMa - 12
-                );
-            }
-
-            if (direcao) tendenciaAnterior = direcao;
-        });
-
-        ctx.restore();
-    }
-};
-
-// ==========================================
-// NAVEGAÇÃO DO GRÁFICO
-// ==========================================
-
-function configurarNavegacaoGrafico(canvas) {
-    canvas.style.cursor = "grab";
-
-    canvas.addEventListener("pointerdown", e => {
-        if (e.button !== 0) return;
-
-        arrastandoGrafico = true;
-        inicioArraste = e.clientX;
-
-        limiteInicio = graficoNexora.scales.x.min;
-        limiteFim = graficoNexora.scales.x.max;
-
-        navegacaoManual = true;
-
-        canvas.style.cursor = "grabbing";
-
-        canvas.setPointerCapture(e.pointerId);
+        strong.textContent = v == null
+            ? "Indisponível"
+            : typeof v === "number"
+                ? v.toFixed(2)
+                : v;
     });
-
-    canvas.addEventListener("pointermove", e => {
-        if (!arrastandoGrafico || !graficoNexora) return;
-
-        const escala = graficoNexora.scales.x;
-
-        const quantidade = escala.width;
-
-        if (!quantidade) return;
-
-        const larguraVisivel = limiteFim - limiteInicio;
-
-        const deslocamento =
-            (e.clientX - inicioArraste) /
-            quantidade * larguraVisivel;
-
-        let inicio = limiteInicio - deslocamento;
-        let fim = limiteFim - deslocamento;
-
-        const maximo = configuracao.quantidadeCandles - 1;
-
-        if (inicio < 0) {
-            fim -= inicio;
-            inicio = 0;
-        }
-
-        if (fim > maximo) {
-            inicio -= fim - maximo;
-            fim = maximo;
-        }
-
-        inicio = Math.max(0, inicio);
-
-        graficoNexora.options.scales.x.min = inicio;
-        graficoNexora.options.scales.x.max = fim;
-
-        graficoNexora.update("none");
-    });
-
-    function finalizarArraste() {
-        arrastandoGrafico = false;
-        canvas.style.cursor = "grab";
-    }
-
-    canvas.addEventListener("pointerup", finalizarArraste);
-    canvas.addEventListener("pointercancel", finalizarArraste);
-
-    canvas.addEventListener("wheel", e => {
-        if (!graficoNexora) return;
-
-        e.preventDefault();
-
-        const escala = graficoNexora.scales.x;
-
-        let inicio = escala.min;
-        let fim = escala.max;
-
-        const centro = escala.getValueForPixel(e.offsetX);
-
-        const fator = e.deltaY < 0 ? 0.8 : 1.25;
-
-        let largura = (fim - inicio) * fator;
-
-        largura = Math.max(10, Math.min(149, largura));
-
-        const proporcao =
-            (centro - inicio) / (fim - inicio);
-
-        inicio = centro - largura * proporcao;
-        fim = inicio + largura;
-
-        const maximo = configuracao.quantidadeCandles - 1;
-
-        if (inicio < 0) {
-            fim -= inicio;
-            inicio = 0;
-        }
-
-        if (fim > maximo) {
-            inicio -= fim - maximo;
-            fim = maximo;
-        }
-
-        graficoNexora.options.scales.x.min = inicio;
-        graficoNexora.options.scales.x.max = fim;
-
-        navegacaoManual = true;
-
-        graficoNexora.update("none");
-
-    }, { passive: false });
 }
 
 // ==========================================
-// VOLTAR AO PRESENTE
+// ANÁLISE DESCRITIVA
 // ==========================================
 
-function voltarAoPresente() {
-    if (!graficoNexora) return;
+function atualizarAnalise(item) {
+    const box = document.querySelectorAll(".bottom .panel")[1];
 
-    const quantidade = graficoNexora.data.labels.length;
+    if (!box || !item?.tendencia) return;
 
-    navegacaoManual = false;
+    const t = item.tendencia;
 
-    graficoNexora.options.scales.x.min =
-        Math.max(0, quantidade - 80);
+    const cor = t.direcao === "ALTA" ? "#16C784" :
+        t.direcao === "BAIXA" ? "#EA3943" :
+        "#E5A000";
 
-    graficoNexora.options.scales.x.max =
-        quantidade - 1;
-
-    graficoNexora.update("none");
+    box.innerHTML = `
+        <h2>Análise NEXORA AI</h2>
+        <h3 style="color:${cor}">${t.seta} ${t.direcao}</h3>
+        <p>Classificação descritiva do período ${periodoAtual}.</p>
+        <p>Pontuação dos indicadores: ${t.pontuacao}</p>
+        <p>RSI: ${t.rsi}</p>
+        <div class="notice">
+            Indicadores educacionais baseados nos dados do mercado.
+            Não representam previsão garantida.
+        </div>
+    `;
 }
 
 // ==========================================
-// GRÁFICO PRINCIPAL
-// ==========================================
-
-function montarGrafico(item) {
-    const candles = item?.candles;
-    const canvas = $("marketChart");
-
-    if (!canvas || !candles?.length) return;
-
-    if (typeof Chart === "undefined") {
-        atualizarStatus("BIBLIOTECA DO GRÁFICO INDISPONÍVEL", "#EA3943");
-        return;
-    }
-
-    const labels = candles.map(c =>
-        new Date(c.tempo).toLocaleTimeString("pt-BR", {
-            timeZone: FUSO,
-            hour: "2-digit",
-            minute: "2-digit"
-        })
-    );
-
-    const fechamentos = candles.map(c => c.fechamento);
-    const medias = candles.map(c => c.mm20);
-
-    if (graficoNexora) {
-        let inicio = graficoNexora.scales.x.min;
-        let fim = graficoNexora.scales.x.max;
-
-        graficoNexora.data.labels = labels;
-        graficoNexora.data.datasets[0].data = fechamentos;
-        graficoNexora.data.datasets[1].data = medias;
-
-        if (!navegacaoManual) {
-            inicio = Math.max(0, candles.length - 80);
-            fim = candles.length - 1;
-        } else {
-            inicio = Math.max(0, Math.min(inicio, candles.length - 2));
-            fim = Math.max(inicio + 1, Math.min(fim, candles.length - 1));
-        }
-
-        graficoNexora.options.scales.x.min = inicio;
-        graficoNexora.options.scales.x.max = fim;
-
-        graficoNexora.update("none");
-        return;
-    }
-
-    if (canvas.parentElement) {
-        canvas.parentElement.style.height = "450px";
-    }
-
-    graficoNexora = new Chart(canvas, {
-        type: "line",
-
-        data: {
-            labels,
-
-            datasets: [
-                {
-                    label: "BTC/USDT",
-                    data: fechamentos,
-                    borderColor: "transparent",
-                    pointRadius: 0,
-                    borderWidth: 0
-                },
-                {
-                    label: "Média móvel 20",
-                    data: medias,
-                    borderColor: "#F5A623",
-                    borderWidth: 1.5,
-                    pointRadius: 0,
-                    spanGaps: true
-                }
-            ]
-        },
-
-        plugins: [candlesPlugin],
-
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            animation: false,
-
-            scales: {
-                x: {
-                    min: Math.max(0, candles.length - 80),
-                    max: candles.length - 1,
-
-                    ticks: {
-                        color: "#9CAABD",
-                        maxTicksLimit: 8
-                    },
-
-                    grid: {
-                        color: "#263447"
-                    }
-                },
-
-                y: {
-                    ticks: {
-                        color: "#9CAABD"
-                    },
-
-                    grid: {
-                        color: "#263447"
-                    }
-                }
-            },
-
-            plugins: {
-                legend: {
-                    labels: {
-                        color: "#FFFFFF"
-                    }
-                }
-            }
-        }
-    });
-
-    configurarNavegacaoGrafico(canvas);
-
-    // Botão de retorno ao presente
-    if (!document.getElementById("nexora-present")) {
-        const botao = document.createElement("button");
-
-        botao.id = "nexora-present";
-        botao.textContent = "↻ Voltar aos candles recentes";
-
-        botao.style.cssText = `
-            padding: 9px 14px;
-            margin: 8px 0;
-            border: 1px solid #00d6c9;
-            border-radius: 7px;
-            background: #172638;
-            color: #00d6c9;
-            cursor: pointer;
-            font-weight: bold;
-        `;
-
-        botao.onclick = voltarAoPresente;
-
-        canvas.parentElement?.appendChild(botao);
-    }
-}
-
-// ==========================================
-// TENDÊNCIAS
+// TENDÊNCIAS DOS PERÍODOS
 // ==========================================
 
 function atualizarTendencias() {
@@ -826,69 +843,6 @@ function atualizarTendencias() {
 }
 
 // ==========================================
-// INDICADORES
-// ==========================================
-
-function atualizarIndicadores(item) {
-    const indicadores = document.querySelectorAll(".indicator");
-
-    const dados = item?.indicadores || {};
-
-    const valores = [
-        dados.rsi,
-        dados.mm20,
-
-        dados.banda_inferior != null &&
-        dados.banda_superior != null
-            ? `${formatarPreco(dados.banda_inferior)} – ${formatarPreco(dados.banda_superior)}`
-            : null
-    ];
-
-    indicadores.forEach((el, i) => {
-        const strong = el.querySelector("strong");
-
-        if (!strong) return;
-
-        const v = valores[i];
-
-        strong.textContent = v == null
-            ? "Indisponível"
-            : typeof v === "number"
-                ? v.toFixed(2)
-                : v;
-    });
-}
-
-// ==========================================
-// ANÁLISE
-// ==========================================
-
-function atualizarAnalise(item) {
-    const box = document.querySelectorAll(".bottom .panel")[1];
-
-    if (!box || !item?.tendencia) return;
-
-    const t = item.tendencia;
-
-    const cor = t.direcao === "ALTA" ? "#16C784" :
-        t.direcao === "BAIXA" ? "#EA3943" :
-        "#E5A000";
-
-    box.innerHTML = `
-        <h2>Análise NEXORA AI</h2>
-        <h3 style="color:${cor}">${t.seta} ${t.direcao}</h3>
-        <p>Classificação técnica do período ${periodoAtual}.</p>
-        <p>Pontuação técnica: ${t.pontuacao}</p>
-        <p>RSI: ${t.rsi}</p>
-
-        <div class="notice">
-            Análise educacional baseada em indicadores históricos.
-            Não representa previsão garantida nem recomendação operacional.
-        </div>
-    `;
-}
-
-// ==========================================
 // INTERFACE
 // ==========================================
 
@@ -905,18 +859,11 @@ function selecionarPeriodo(p) {
 
     periodoAtual = p;
 
-    // Cada período começa mostrando os candles recentes
-    navegacaoManual = false;
-
     atualizarInterface(dadosDashboard.periodos[p]);
-
-    document.querySelectorAll(".nav-link").forEach(a => {
-        a.classList.toggle("active", a.dataset.menu === p);
-    });
 }
 
 // ==========================================
-// SELETOR DE PERÍODOS
+// BOTÕES DE PERÍODO
 // ==========================================
 
 function configurarBotoesPeriodo() {
@@ -927,13 +874,8 @@ function configurarBotoesPeriodo() {
     const seletor = document.createElement("div");
 
     seletor.className = "period-selector";
-
-    seletor.style.cssText = `
-        display:flex;
-        gap:7px;
-        flex-wrap:wrap;
-        margin:12px 0;
-    `;
+    seletor.style.cssText =
+        "display:flex;gap:7px;flex-wrap:wrap;margin:12px 0;";
 
     periodos.forEach(p => {
         const botao = document.createElement("button");
@@ -953,9 +895,7 @@ function configurarBotoesPeriodo() {
             font-weight:bold;
         `;
 
-        botao.addEventListener("click", () => {
-            selecionarPeriodo(p);
-        });
+        botao.addEventListener("click", () => selecionarPeriodo(p));
 
         seletor.appendChild(botao);
     });
@@ -1006,7 +946,7 @@ function configurarMenus() {
 }
 
 // ==========================================
-// CARTÕES
+// CARTÕES DE PERÍODO
 // ==========================================
 
 function configurarCartoesPeriodo() {
@@ -1026,30 +966,11 @@ function configurarCartoesPeriodo() {
 }
 
 // ==========================================
-// RELÓGIO BRASÍLIA
-// ==========================================
-
-function updateClock() {
-    const clock = $("clock");
-
-    if (clock) {
-        clock.textContent = new Date().toLocaleTimeString(
-            "pt-BR",
-            {
-                timeZone: FUSO,
-                hour12: false
-            }
-        );
-    }
-}
-
-// ==========================================
 // INICIALIZAÇÃO
 // ==========================================
 
-updateClock();
-
-setInterval(updateClock, 1000);
+atualizarRelogio();
+setInterval(atualizarRelogio, 1000);
 
 configurarMenus();
 configurarCartoesPeriodo();
@@ -1057,7 +978,6 @@ configurarBotoesPeriodo();
 
 carregarDashboard();
 
-setInterval(
-    carregarDashboard,
-    configuracao.intervaloAtualizacao
-);
+// ==========================================
+// FIM NEXORA AI
+// ==========================================
