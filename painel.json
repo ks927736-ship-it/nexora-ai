@@ -1,0 +1,40 @@
+{
+    "5M": {
+        "status": "OK",
+        "ultimo_preco": 46429.53,
+        "variacao_pct": -0.03447047875856368,
+        "maxima": 46457.99,
+        "minima": 46337.04,
+        "volume": 46.19789,
+        "media_20": 46629.264,
+        "volatilidade_20": 0.28118556356164986,
+        "amplitude_pct": 0.2605023139368352
+    },
+    "15M": {
+        "status": "OK",
+        "ultimo_preco": 46430.49,
+        "variacao_pct": -0.09164445308984526,
+        "maxima": 46513.3,
+        "minima": 46337.04,
+        "volume": 134.59437,
+        "media_20": 47277.169,
+        "volatilidade_20": 0.3337754779885079,
+        "amplitude_pct": 0.3796212359593923
+    },
+    "1H": {
+        "status": "OK",
+        "ultimo_preco": 46371.88,
+        "variacao_pct": -0.6907250782267171,
+        "maxima": 46978.89,
+        "minima": 46364.38,
+        "volume": 1884.09074
+    },
+    "1D": {
+        "status": "OK",
+        "ultimo_preco": 47428.06,
+        "variacao_pct": 2.152373723689238,
+        "maxima": 48766.96,
+        "minima": 45867.57,
+        "volume": 47593.23317
+    }
+}

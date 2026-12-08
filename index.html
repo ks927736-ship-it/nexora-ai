@@ -1,0 +1,103 @@
+
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEXORA AI</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+
+<body>
+<div class="sidebar">
+    <h2>NEXORA<span> AI</span></h2>
+    <p class="subtitle">MARKET INTELLIGENCE</p>
+
+    <nav>
+        <a class="active">◈ Visão geral</a>
+        <a>◉ Mercado</a>
+        <a>▤ Indicadores</a>
+        <a>◷ Histórico</a>
+        <a>⚙ Configurações</a>
+    </nav>
+
+    <div class="status">
+        <span class="dot"></span> SISTEMA ONLINE
+    </div>
+</div>
+
+<main>
+    <header>
+        <div>
+            <h1>Painel de inteligência</h1>
+            <p>Análise estatística do mercado de criptomoedas</p>
+        </div>
+        <div class="clock" id="clock">--:--:--</div>
+    </header>
+
+    <section class="cards">
+        <div class="card">
+            <small>ATIVO MONITORADO</small>
+            <h2>BTC / USDT</h2>
+            <p>Bitcoin</p>
+        </div>
+
+        <div class="card">
+            <small>TIMEFRAME</small>
+            <h2>5M · 15M</h2>
+            <p>1H · 1D</p>
+        </div>
+
+        <div class="card">
+            <small>MOTOR DE ANÁLISE</small>
+            <h2>ESTATÍSTICO</h2>
+            <p>Aguardando conexão</p>
+        </div>
+    </section>
+
+    <section class="panel">
+        <div class="panel-title">
+            <h2>Gráfico de mercado</h2>
+            <span>BTC / USDT</span>
+        </div>
+        <canvas id="marketChart"></canvas>
+    </section>
+
+    <section class="bottom">
+        <div class="panel">
+            <h2>Indicadores técnicos</h2>
+            <div class="indicator">RSI <strong>Aguardando dados</strong></div>
+            <div class="indicator">Médias móveis <strong>Aguardando dados</strong></div>
+            <div class="indicator">Bandas de Bollinger <strong>Aguardando dados</strong></div>
+        </div>
+
+        <div class="panel">
+            <h2>Análise NEXORA AI</h2>
+            <p>O sistema está aguardando conexão com o motor estatístico.</p>
+            <div class="notice">Análises educacionais — sem ordens de negociação.</div>
+        </div>
+    </section>
+
+<section class="panel">
+    <h2>Direção do mercado — Análise estatística</h2>
+    <div class="cards" id="trendCards">
+        <div class="card"><small>5 MINUTOS</small><h2 id="trend-5M">↔</h2><p id="label-5M">Carregando...</p></div>
+        <div class="card"><small>15 MINUTOS</small><h2 id="trend-15M">↔</h2><p id="label-15M">Carregando...</p></div>
+        <div class="card"><small>1 HORA</small><h2 id="trend-1H">↔</h2><p id="label-1H">Carregando...</p></div>
+        <div class="card"><small>1 DIA</small><h2 id="trend-1D">↔</h2><p id="label-1D">Carregando...</p></div>
+    </div>
+    <p>Classificações estatísticas, não garantias de direção futura.</p>
+</section>
+
+<footer class="panel" style="text-align:center;margin-top:25px">
+    <h2 style="color:#00d6c9">NEXORA AI</h2>
+    <p>Desenvolvida e idealizada por Kenny Souza</p>
+    <small>INDEPENDENT MARKET INTELLIGENCE</small>
+</footer>
+
+</main>
+
+<script src="script.js"></script>
+</body>
+</html>

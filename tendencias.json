@@ -1,0 +1,30 @@
+{
+    "5M": {
+        "direcao": "Baixa",
+        "seta": "↓",
+        "media9": 46471.72444444444,
+        "media20": 46629.264,
+        "ultimo_preco": 46429.53
+    },
+    "15M": {
+        "direcao": "Baixa",
+        "seta": "↓",
+        "media9": 46736.602222222224,
+        "media20": 47277.169,
+        "ultimo_preco": 46430.49
+    },
+    "1H": {
+        "direcao": "Alta",
+        "seta": "↑",
+        "media9": 47413.46555555556,
+        "media20": 47370.577,
+        "ultimo_preco": 46371.88
+    },
+    "1D": {
+        "direcao": "Baixa",
+        "seta": "↓",
+        "media9": 52616.177777777775,
+        "media20": 57023.6735,
+        "ultimo_preco": 47428.06
+    }
+}
