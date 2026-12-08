@@ -1,8 +1,11 @@
 
+// ==========================================
 // NEXORA AI - SCRIPT PRINCIPAL
-// Mantém a interface e adiciona candles e setas.
+// Versão com seletor de períodos integrado
+// ==========================================
 
 const periodos = ["5M", "15M", "1H", "1D"];
+
 let periodoAtual = "5M";
 let dadosDashboard = null;
 let graficoNexora = null;
@@ -10,17 +13,26 @@ let secaoHistorico = null;
 
 const $ = id => document.getElementById(id);
 
+// ==========================================
+// STATUS
+// ==========================================
+
 function atualizarStatus(mensagem, cor = "#00d6c9") {
     const status = document.querySelector(".status");
+
     if (status) {
         status.innerHTML =
-        `<span class="dot" style="background:${cor}"></span> ${mensagem}`;
+            `<span class="dot" style="background:${cor}"></span> ${mensagem}`;
     }
 }
 
 function mostrarTexto(el, texto) {
-    if (el) el.textContent = texto;
+    if (el) el.textContent = texto ?? "N/D";
 }
+
+// ==========================================
+// HISTÓRICO
+// ==========================================
 
 function criarHistorico() {
     if (secaoHistorico) return;
@@ -30,23 +42,33 @@ function criarHistorico() {
     secaoHistorico.id = "nexora-history";
 
     secaoHistorico.innerHTML = `
-    <h2>Histórico de mercado</h2>
-    <div style="overflow-x:auto">
-    <table style="width:100%">
-    <thead><tr>
-    <th>Horário</th><th>Abertura</th><th>Máxima</th>
-    <th>Mínima</th><th>Fechamento</th><th>Volume</th>
-    </tr></thead>
-    <tbody id="historyBody"></tbody>
-    </table></div>`;
+        <h2>Histórico de mercado</h2>
+        <div style="overflow-x:auto">
+            <table style="width:100%">
+                <thead>
+                    <tr>
+                        <th>Horário</th>
+                        <th>Abertura</th>
+                        <th>Máxima</th>
+                        <th>Mínima</th>
+                        <th>Fechamento</th>
+                        <th>Volume</th>
+                    </tr>
+                </thead>
+                <tbody id="historyBody"></tbody>
+            </table>
+        </div>
+    `;
 
     document.querySelector("main")?.appendChild(secaoHistorico);
 }
 
 function atualizarHistorico(item) {
     criarHistorico();
+
     const tbody = $("historyBody");
-    if (!tbody) return;
+
+    if (!tbody || !item?.candles) return;
 
     tbody.innerHTML = "";
 
@@ -55,14 +77,22 @@ function atualizarHistorico(item) {
 
         [
             new Date(c.tempo).toLocaleString("pt-BR"),
-            c.abertura, c.maxima, c.minima,
-            c.fechamento, c.volume
+            c.abertura,
+            c.maxima,
+            c.minima,
+            c.fechamento,
+            c.volume
         ].forEach(v => {
             const td = document.createElement("td");
+
             td.style.padding = "9px";
+
             td.textContent = typeof v === "number"
-                ? v.toLocaleString("pt-BR", {maximumFractionDigits: 2})
-                : v;
+                ? v.toLocaleString("pt-BR", {
+                    maximumFractionDigits: 2
+                })
+                : v ?? "N/D";
+
             tr.appendChild(td);
         });
 
@@ -70,24 +100,35 @@ function atualizarHistorico(item) {
     });
 }
 
+// ==========================================
+// DESENHO DOS CANDLES
+// ==========================================
+
 const candlesPlugin = {
     id: "nexoraCandles",
 
     afterDraw(chart) {
         if (!dadosDashboard) return;
 
-        const item = dadosDashboard.periodos[periodoAtual];
-        if (!item) return;
+        const item = dadosDashboard.periodos?.[periodoAtual];
+
+        if (!item?.candles) return;
 
         const candles = item.candles;
         const ctx = chart.ctx;
         const xs = chart.scales.x;
         const ys = chart.scales.y;
 
+        if (!xs || !ys || !chart.chartArea) return;
+
         const area = chart.chartArea;
+
         const largura = Math.max(
             2,
-            Math.min(12, (area.right-area.left)/candles.length * 0.65)
+            Math.min(
+                12,
+                (area.right - area.left) / candles.length * 0.65
+            )
         );
 
         ctx.save();
@@ -96,13 +137,16 @@ const candlesPlugin = {
 
         candles.forEach((c, i) => {
             const valores = [
-                Number(c.abertura), Number(c.fechamento),
-                Number(c.maxima), Number(c.minima)
+                Number(c.abertura),
+                Number(c.fechamento),
+                Number(c.maxima),
+                Number(c.minima)
             ];
 
             if (!valores.every(Number.isFinite)) return;
 
             const [ab, fe, ma, mi] = valores;
+
             const x = xs.getPixelForValue(i);
 
             const cor = fe >= ab ? "#16C784" : "#EA3943";
@@ -115,6 +159,7 @@ const candlesPlugin = {
             // Pavio
             ctx.strokeStyle = cor;
             ctx.lineWidth = 1.5;
+
             ctx.beginPath();
             ctx.moveTo(x, yMa);
             ctx.lineTo(x, yMi);
@@ -122,69 +167,150 @@ const candlesPlugin = {
 
             // Corpo
             ctx.fillStyle = cor;
+
             ctx.fillRect(
-                x-largura/2,
-                Math.min(yAb,yFe),
+                x - largura / 2,
+                Math.min(yAb, yFe),
                 largura,
-                Math.max(1,Math.abs(yAb-yFe))
+                Math.max(1, Math.abs(yAb - yFe))
             );
 
             // Mudança de tendência pela MM20
+            if (c.mm20 == null) return;
+
             const mm = Number(c.mm20);
 
-            if (Number.isFinite(mm)) {
-                const direcao = fe > mm ? "ALTA" :
-                    fe < mm ? "BAIXA" : null;
+            if (!Number.isFinite(mm)) return;
 
-                if (direcao && tendenciaAnterior &&
-                    direcao !== tendenciaAnterior) {
+            const direcao = fe > mm ? "ALTA" :
+                fe < mm ? "BAIXA" : null;
 
-                    ctx.fillStyle = direcao === "ALTA"
-                        ? "#16C784" : "#EA3943";
+            if (
+                direcao &&
+                tendenciaAnterior &&
+                direcao !== tendenciaAnterior
+            ) {
+                ctx.fillStyle = direcao === "ALTA"
+                    ? "#16C784"
+                    : "#EA3943";
 
-                    ctx.font = "bold 18px Arial";
-                    ctx.textAlign = "center";
+                ctx.font = "bold 18px Arial";
+                ctx.textAlign = "center";
 
-                    ctx.fillText(
-                        direcao === "ALTA" ? "▲" : "▼",
-                        x,
-                        direcao === "ALTA" ? yMi+18 : yMa-12
-                    );
-                }
-
-                if (direcao) tendenciaAnterior = direcao;
+                ctx.fillText(
+                    direcao === "ALTA" ? "▲" : "▼",
+                    x,
+                    direcao === "ALTA" ? yMi + 18 : yMa - 12
+                );
             }
+
+            if (direcao) tendenciaAnterior = direcao;
         });
 
         ctx.restore();
     }
 };
 
+// ==========================================
+// SELETOR DE PERÍODOS
+// ==========================================
+
+function configurarBotoesPeriodo() {
+    const titulo = document.querySelector(".panel-title");
+
+    if (!titulo || document.querySelector(".period-selector")) return;
+
+    const seletor = document.createElement("div");
+
+    seletor.className = "period-selector";
+
+    seletor.style.display = "flex";
+    seletor.style.gap = "7px";
+    seletor.style.flexWrap = "wrap";
+    seletor.style.margin = "12px 0";
+
+    periodos.forEach(p => {
+        const botao = document.createElement("button");
+
+        botao.type = "button";
+        botao.textContent = p;
+        botao.dataset.period = p;
+        botao.className = "period-btn";
+
+        botao.style.padding = "9px 16px";
+        botao.style.borderRadius = "7px";
+        botao.style.border = "1px solid #263447";
+        botao.style.background = "#172638";
+        botao.style.color = "#9CAABD";
+        botao.style.cursor = "pointer";
+        botao.style.fontWeight = "bold";
+
+        botao.addEventListener("click", () => {
+            selecionarPeriodo(p);
+        });
+
+        seletor.appendChild(botao);
+    });
+
+    titulo.appendChild(seletor);
+}
+
+function atualizarBotoesPeriodo() {
+    document.querySelectorAll(".period-btn").forEach(botao => {
+        const ativo = botao.dataset.period === periodoAtual;
+
+        botao.style.background = ativo ? "#00d6c9" : "#172638";
+        botao.style.color = ativo ? "#071421" : "#9CAABD";
+        botao.style.borderColor = ativo ? "#00d6c9" : "#263447";
+    });
+}
+
+// ==========================================
+// GRÁFICO
+// ==========================================
+
 function montarGrafico(item) {
-    const candles = item.candles;
+    const candles = item?.candles;
     const canvas = $("marketChart");
 
-    if (!canvas || !candles.length) return;
+    if (!canvas || !candles?.length) return;
 
-    if (graficoNexora) graficoNexora.destroy();
+    if (typeof Chart === "undefined") {
+        atualizarStatus("BIBLIOTECA DO GRÁFICO INDISPONÍVEL", "#EA3943");
+        return;
+    }
+
+    if (graficoNexora) {
+        graficoNexora.destroy();
+        graficoNexora = null;
+    }
+
+    canvas.parentElement.style.height = "450px";
 
     graficoNexora = new Chart(canvas, {
         type: "line",
 
         data: {
-            labels: candles.map(c => new Date(c.tempo).toLocaleString("pt-BR")),
+            labels: candles.map(c =>
+                new Date(c.tempo).toLocaleString("pt-BR")
+            ),
 
             datasets: [
                 {
                     label: "Escala BTC/USDT",
+
                     data: candles.map(c => Number(c.fechamento)),
+
                     borderColor: "transparent",
                     pointRadius: 0,
                     borderWidth: 0
                 },
+
                 {
                     label: "Média móvel 20",
+
                     data: candles.map(c => c.mm20 ?? null),
+
                     borderColor: "#F5A623",
                     borderWidth: 1.5,
                     pointRadius: 0,
@@ -202,34 +328,55 @@ function montarGrafico(item) {
 
             scales: {
                 x: {
-                    ticks: {color:"#9CAABD", maxTicksLimit:8},
-                    grid: {color:"#263447"}
+                    ticks: {
+                        color: "#9CAABD",
+                        maxTicksLimit: 8
+                    },
+
+                    grid: {
+                        color: "#263447"
+                    }
                 },
+
                 y: {
-                    ticks: {color:"#9CAABD"},
-                    grid: {color:"#263447"}
+                    ticks: {
+                        color: "#9CAABD"
+                    },
+
+                    grid: {
+                        color: "#263447"
+                    }
                 }
             },
 
             plugins: {
-                legend: {labels:{color:"#FFFFFF"}}
+                legend: {
+                    labels: {
+                        color: "#FFFFFF"
+                    }
+                }
             }
         }
     });
-
-    canvas.parentElement.style.height = "450px";
 }
 
+// ==========================================
+// TENDÊNCIAS
+// ==========================================
+
 function atualizarTendencias() {
+    if (!dadosDashboard?.periodos) return;
+
     periodos.forEach(p => {
         const item = dadosDashboard.periodos[p];
-        if (!item) return;
 
-        const seta = $("trend-"+p);
-        const label = $("label-"+p);
+        if (!item?.tendencia) return;
 
-        mostrarTexto(seta,item.tendencia.seta);
-        mostrarTexto(label,item.tendencia.direcao);
+        const seta = $("trend-" + p);
+        const label = $("label-" + p);
+
+        mostrarTexto(seta, item.tendencia.seta);
+        mostrarTexto(label, item.tendencia.direcao);
 
         if (seta) {
             seta.style.color =
@@ -240,92 +387,162 @@ function atualizarTendencias() {
     });
 }
 
+// ==========================================
+// INDICADORES
+// ==========================================
+
 function atualizarIndicadores(item) {
     const indicadores = document.querySelectorAll(".indicator");
 
+    const dados = item?.indicadores || {};
+
     const valores = [
-        item.indicadores.rsi,
-        item.indicadores.mm20,
-        item.indicadores.banda_inferior != null &&
-        item.indicadores.banda_superior != null
-        ? `${item.indicadores.banda_inferior.toFixed(2)} – ${item.indicadores.banda_superior.toFixed(2)}`
-        : null
+        dados.rsi,
+        dados.mm20,
+
+        dados.banda_inferior != null &&
+        dados.banda_superior != null
+            ? `${Number(dados.banda_inferior).toFixed(2)} – ${Number(dados.banda_superior).toFixed(2)}`
+            : null
     ];
 
-    indicadores.forEach((el,i) => {
+    indicadores.forEach((el, i) => {
         const strong = el.querySelector("strong");
-        if (strong) {
-            const v = valores[i];
-            strong.textContent = v == null
-                ? "Indisponível"
-                : typeof v === "number" ? v.toFixed(2) : v;
-        }
+
+        if (!strong) return;
+
+        const v = valores[i];
+
+        strong.textContent = v == null
+            ? "Indisponível"
+            : typeof v === "number"
+                ? v.toFixed(2)
+                : v;
     });
 }
 
+// ==========================================
+// ANÁLISE
+// ==========================================
+
 function atualizarAnalise(item) {
     const box = document.querySelectorAll(".bottom .panel")[1];
-    if (!box) return;
+
+    if (!box || !item?.tendencia) return;
 
     const t = item.tendencia;
+
     const cor = t.direcao === "ALTA" ? "#16C784" :
-        t.direcao === "BAIXA" ? "#EA3943" : "#E5A000";
+        t.direcao === "BAIXA" ? "#EA3943" :
+        "#E5A000";
 
     box.innerHTML = `
-    <h2>Análise NEXORA AI</h2>
-    <h3 style="color:${cor}">${t.seta} ${t.direcao}</h3>
-    <p>Classificação técnica do período ${periodoAtual}.</p>
-    <p>Pontuação estatística: ${t.pontuacao ?? "N/D"}</p>
-    <p>RSI: ${t.rsi ?? "N/D"}</p>
-    <div class="notice">Análise educacional, sem garantia de resultados.</div>`;
+        <h2>Análise NEXORA AI</h2>
+
+        <h3 style="color:${cor}">
+            ${t.seta ?? "↔"} ${t.direcao ?? "INDEFINIDA"}
+        </h3>
+
+        <p>Classificação técnica do período ${periodoAtual}.</p>
+
+        <p>Pontuação estatística: ${t.pontuacao ?? "N/D"}</p>
+
+        <p>RSI: ${t.rsi ?? "N/D"}</p>
+
+        <div class="notice">
+            Análise educacional, sem garantia de resultados.
+        </div>
+    `;
 }
 
+// ==========================================
+// SELEÇÃO DE PERÍODO
+// ==========================================
+
 function selecionarPeriodo(p) {
-    if (!dadosDashboard?.periodos[p]) return;
+    if (!dadosDashboard?.periodos?.[p]) {
+        console.warn("Período indisponível:", p);
+        return;
+    }
 
     periodoAtual = p;
+
     const item = dadosDashboard.periodos[p];
 
     montarGrafico(item);
     atualizarIndicadores(item);
     atualizarAnalise(item);
     atualizarHistorico(item);
+    atualizarBotoesPeriodo();
 
     document.querySelectorAll(".nav-link").forEach(a => {
-        a.classList.toggle("active",a.dataset.menu === p);
+        a.classList.toggle("active", a.dataset.menu === p);
     });
 }
+
+// ==========================================
+// CARREGAMENTO DOS DADOS
+// ==========================================
 
 async function carregarDashboard() {
     try {
         const resposta = await fetch(
-            "dashboard.json?t="+Date.now(),
-            {cache:"no-store"}
+            "dashboard.json?t=" + Date.now(),
+            {
+                cache: "no-store"
+            }
         );
 
-        if (!resposta.ok) throw new Error("Dados indisponíveis");
+        if (!resposta.ok) {
+            throw new Error("Dados indisponíveis");
+        }
 
-        dadosDashboard = await resposta.json();
+        const novosDados = await resposta.json();
+
+        if (!novosDados.periodos) {
+            throw new Error("Estrutura de períodos inválida");
+        }
+
+        dadosDashboard = novosDados;
 
         atualizarTendencias();
+
+        if (!dadosDashboard.periodos[periodoAtual]) {
+            periodoAtual = "5M";
+        }
+
         selecionarPeriodo(periodoAtual);
 
-        const motor = document.querySelector(".cards .card:nth-child(3)");
+        const motor = document.querySelector(
+            ".cards .card:nth-child(3)"
+        );
+
         if (motor) {
-            motor.querySelector("h2").textContent = "CONECTADO";
-            motor.querySelector("p").textContent = "Motor estatístico ativo";
+            const h2 = motor.querySelector("h2");
+            const p = motor.querySelector("p");
+
+            if (h2) h2.textContent = "CONECTADO";
+            if (p) p.textContent = "Motor estatístico ativo";
         }
 
         atualizarStatus(
-            "DADOS CARREGADOS · "+
+            "DADOS CARREGADOS · " +
             new Date(dadosDashboard.atualizado).toLocaleTimeString("pt-BR")
         );
 
-    } catch(e) {
-        console.error(e);
-        atualizarStatus("AGUARDANDO ARQUIVO DE DADOS","#E5A000");
+    } catch (e) {
+        console.error("Erro NEXORA:", e);
+
+        atualizarStatus(
+            "AGUARDANDO ARQUIVO DE DADOS",
+            "#E5A000"
+        );
     }
 }
+
+// ==========================================
+// MENUS LATERAIS
+// ==========================================
 
 function configurarMenus() {
     const links = document.querySelectorAll(".sidebar nav a");
@@ -338,44 +555,68 @@ function configurarMenus() {
         () => document.querySelector(".bottom .notice")
     ];
 
-    links.forEach((link,i) => {
+    links.forEach((link, i) => {
         link.style.cursor = "pointer";
 
-        link.addEventListener("click",() => {
-            if (i===3) criarHistorico();
+        link.addEventListener("click", () => {
+            if (i === 3) criarHistorico();
 
-            destinos[i]()?.scrollIntoView({
-                behavior:"smooth",block:"start"
+            destinos[i]?.()?.scrollIntoView({
+                behavior: "smooth",
+                block: "start"
             });
 
-            links.forEach(a=>a.classList.remove("active"));
+            links.forEach(a => a.classList.remove("active"));
+
             link.classList.add("active");
         });
     });
 }
 
+// ==========================================
+// CARTÕES DE TENDÊNCIA
+// ==========================================
+
 function configurarCartoesPeriodo() {
-    document.querySelectorAll("#trendCards .card").forEach((card,i) => {
-        card.style.cursor="pointer";
-        card.addEventListener("click",() => {
-            if(periodos[i]) {
+    document.querySelectorAll("#trendCards .card").forEach((card, i) => {
+        card.style.cursor = "pointer";
+
+        card.addEventListener("click", () => {
+            if (periodos[i]) {
                 selecionarPeriodo(periodos[i]);
+
                 document.querySelector(".panel")?.scrollIntoView({
-                    behavior:"smooth"
+                    behavior: "smooth"
                 });
             }
         });
     });
 }
 
+// ==========================================
+// RELÓGIO
+// ==========================================
+
 function updateClock() {
-    const clock=$("clock");
-    if(clock) clock.textContent=new Date().toLocaleTimeString("pt-BR");
+    const clock = $("clock");
+
+    if (clock) {
+        clock.textContent = new Date().toLocaleTimeString("pt-BR");
+    }
 }
 
+// ==========================================
+// INICIALIZAÇÃO
+// ==========================================
+
 updateClock();
-setInterval(updateClock,1000);
+
+setInterval(updateClock, 1000);
+
 configurarMenus();
 configurarCartoesPeriodo();
+configurarBotoesPeriodo();
+
 carregarDashboard();
-setInterval(carregarDashboard,30000);
+
+setInterval(carregarDashboard, 30000);
