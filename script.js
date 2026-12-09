@@ -1,18 +1,31 @@
 
 // ==========================================
-// NEXORA AI - BTC/USDT EM TEMPO REAL
-// Binance REST + WebSocket
-// Motor de sinais + projeção visual
+// NEXORA AI - MULTI ASSET ENGINE
+// BINANCE REALTIME + EXNOVA ADAPTER
 // ==========================================
 
 const periodos = ["5M", "15M", "1H", "1D"];
 
+const ativos = [
+    { simbolo: "BTCUSDT", nome: "BTC/USDT" },
+    { simbolo: "ETHUSDT", nome: "ETH/USDT" },
+    { simbolo: "SOLUSDT", nome: "SOL/USDT" },
+    { simbolo: "XRPUSDT", nome: "XRP/USDT" },
+    { simbolo: "BNBUSDT", nome: "BNB/USDT" }
+];
+
 const configuracao = {
-    simbolo: "BTCUSDT",
     quantidadeCandles: 150,
     api: "https://api.binance.com/api/v3/klines",
     websocket: "wss://stream.binance.com:9443/stream?streams=",
-    espacoFuturo: 24
+    espacoFuturo: 24,
+
+    exnova: {
+        // Não atribuir o active_id 76 ao BTC:
+        // essa correspondência ainda não foi validada.
+        activeIds: {},
+        periodosPorSize: {}
+    }
 };
 
 const intervalosBinance = {
@@ -25,18 +38,33 @@ const intervalosBinance = {
 const $ = id => document.getElementById(id);
 const FUSO = "America/Sao_Paulo";
 
+let ativoAtual = "BTCUSDT";
 let periodoAtual = "5M";
-let dadosDashboard = { periodos: {} };
+
+let dadosDashboard = {};
 let dadosBrutos = {};
+let dadosExnova = {};
+
 let graficoNexora = null;
 let secaoHistorico = null;
 let conexaoWS = null;
 let reconexaoTimer = null;
 let intervaloReconexao = 2000;
 let carregando = false;
+let fonteAtual = "BINANCE";
 
 // ==========================================
-// STATUS E FORMATAÇÃO
+// INICIALIZAÇÃO DOS ATIVOS
+// ==========================================
+
+ativos.forEach(ativo => {
+    dadosDashboard[ativo.simbolo] = { periodos: {} };
+    dadosBrutos[ativo.simbolo] = {};
+    dadosExnova[ativo.simbolo] = {};
+});
+
+// ==========================================
+// STATUS
 // ==========================================
 
 function atualizarStatus(mensagem, cor = "#00d6c9") {
@@ -137,30 +165,22 @@ function calcularBollinger(valores, periodo = 20) {
 }
 
 // ==========================================
-// MOTOR DE SINAIS - VERSÃO AJUSTADA
+// SINAIS EXPERIMENTAIS
 // ==========================================
 
 function calcularSinais(candles) {
-    const sinais = [];
-
-    for (let i = 0; i < candles.length; i++) {
-        const c = candles[i];
-
+    return candles.map(c => {
         if (
             c.mm9 == null ||
             c.mm20 == null ||
             c.mm50 == null ||
             c.mm72 == null ||
             c.rsi == null
-        ) {
-            sinais.push(null);
-            continue;
-        }
+        ) return null;
 
         let compra = 0;
         let venda = 0;
 
-        // Médias móveis
         if (c.mm9 > c.mm20) compra += 2;
         if (c.mm9 < c.mm20) venda += 2;
 
@@ -170,46 +190,30 @@ function calcularSinais(candles) {
         if (c.mm50 > c.mm72) compra++;
         if (c.mm50 < c.mm72) venda++;
 
-        // Preço em relação à média
         if (c.fechamento > c.mm20) compra++;
         if (c.fechamento < c.mm20) venda++;
 
-        // RSI
         if (c.rsi > 50 && c.rsi < 75) compra++;
         if (c.rsi < 50 && c.rsi > 25) venda++;
 
-        // Bandas de Bollinger
-        if (
-            c.banda_inferior != null &&
-            c.fechamento > c.banda_inferior
-        ) compra++;
+        if (c.banda_inferior != null &&
+            c.fechamento > c.banda_inferior) compra++;
 
-        if (
-            c.banda_superior != null &&
-            c.fechamento < c.banda_superior
-        ) venda++;
+        if (c.banda_superior != null &&
+            c.fechamento < c.banda_superior) venda++;
 
-        // Direção do candle
         if (c.fechamento > c.abertura) compra++;
         if (c.fechamento < c.abertura) venda++;
 
-        let tipo = null;
+        if (compra >= 4 && compra > venda) return "COMPRA";
+        if (venda >= 4 && venda > compra) return "VENDA";
 
-        // Pontuação menos restritiva
-        if (compra >= 4 && compra > venda) {
-            tipo = "COMPRA";
-        } else if (venda >= 4 && venda > compra) {
-            tipo = "VENDA";
-        }
-
-        sinais.push(tipo);
-    }
-
-    return sinais;
+        return null;
+    });
 }
 
 // ==========================================
-// ANÁLISE DO MERCADO
+// TENDÊNCIA
 // ==========================================
 
 function analisarMercado(candles, medias, rsi) {
@@ -223,10 +227,12 @@ function analisarMercado(candles, medias, rsi) {
     }
 
     const ultimo = candles.at(-1);
+
     const mm20 = medias.mm20.at(-1);
     const mm50 = medias.mm50.at(-1);
     const mm9 = medias.mm9.at(-1);
     const mm72 = medias.mm72.at(-1);
+
     const ultimoRSI = rsi.at(-1);
 
     let pontos = 0;
@@ -262,7 +268,7 @@ function analisarMercado(candles, medias, rsi) {
 }
 
 // ==========================================
-// PROJEÇÃO MATEMÁTICA CORRIGIDA
+// PROJEÇÃO MATEMÁTICA
 // ==========================================
 
 function calcularProjecao(candles) {
@@ -270,11 +276,10 @@ function calcularProjecao(candles) {
 
     if (quantidade < 5) return null;
 
-    const amostra = candles.slice(-quantidade);
-    const valores = amostra.map(c => c.fechamento);
+    const valores = candles.slice(-quantidade)
+        .map(c => c.fechamento);
 
     const n = valores.length;
-
     const mediaX = (n - 1) / 2;
     const mediaY = valores.reduce((a, b) => a + b, 0) / n;
 
@@ -313,7 +318,7 @@ function calcularProjecao(candles) {
 }
 
 // ==========================================
-// PROCESSAMENTO DOS DADOS
+// PROCESSAR CANDLES
 // ==========================================
 
 function processarCandles(resposta) {
@@ -349,9 +354,7 @@ function processarCandles(resposta) {
 
     const sinais = calcularSinais(candles);
 
-    candles.forEach((c, i) => {
-        c.sinal = sinais[i];
-    });
+    candles.forEach((c, i) => c.sinal = sinais[i]);
 
     const tendencia = analisarMercado(
         candles,
@@ -377,13 +380,13 @@ function processarCandles(resposta) {
 }
 
 // ==========================================
-// HISTÓRICO INICIAL - BINANCE
+// BINANCE - HISTÓRICO
 // ==========================================
 
-async function buscarPeriodo(periodo) {
+async function buscarPeriodo(simbolo, periodo) {
     const url = new URL(configuracao.api);
 
-    url.searchParams.set("symbol", configuracao.simbolo);
+    url.searchParams.set("symbol", simbolo);
     url.searchParams.set("interval", intervalosBinance[periodo]);
     url.searchParams.set("limit", configuracao.quantidadeCandles);
 
@@ -392,22 +395,88 @@ async function buscarPeriodo(periodo) {
     });
 
     if (!resposta.ok) {
-        throw new Error(`Erro Binance ${resposta.status}`);
+        throw new Error(`${simbolo} ${periodo}: HTTP ${resposta.status}`);
     }
 
     const dados = await resposta.json();
 
     if (!Array.isArray(dados) || !dados.length) {
-        throw new Error(`Sem dados em ${periodo}`);
+        throw new Error(`Sem dados: ${simbolo} ${periodo}`);
     }
 
-    dadosBrutos[periodo] = dados;
+    dadosBrutos[simbolo][periodo] = dados;
 
     return processarCandles(dados);
 }
 
 // ==========================================
-// WEBSOCKET
+// CARREGAR ATIVOS
+// ==========================================
+
+async function carregarAtivo(simbolo) {
+    const resultados = await Promise.allSettled(
+        periodos.map(p => buscarPeriodo(simbolo, p))
+    );
+
+    let sucessos = 0;
+
+    resultados.forEach((resultado, i) => {
+        if (resultado.status === "fulfilled") {
+            dadosDashboard[simbolo].periodos[periodos[i]] =
+                resultado.value;
+            sucessos++;
+        } else {
+            console.error(resultado.reason);
+        }
+    });
+
+    if (!sucessos) {
+        throw new Error(`Não foi possível carregar ${simbolo}`);
+    }
+
+    return sucessos;
+}
+
+async function carregarDashboard() {
+    if (carregando) return;
+
+    carregando = true;
+
+    atualizarStatus("CARREGANDO MERCADOS...", "#E5A000");
+
+    try {
+        const resultados = await Promise.allSettled(
+            ativos.map(a => carregarAtivo(a.simbolo))
+        );
+
+        const sucessos = resultados.filter(
+            r => r.status === "fulfilled"
+        ).length;
+
+        atualizarTendencias();
+
+        const item =
+            dadosDashboard[ativoAtual].periodos[periodoAtual];
+
+        if (item) atualizarInterface(item);
+
+        conectarWebSocket();
+
+        atualizarStatus(
+            `BINANCE · ${sucessos}/${ativos.length} ATIVOS CARREGADOS`,
+            sucessos === ativos.length ? "#16C784" : "#E5A000"
+        );
+
+    } catch (erro) {
+        console.error("NEXORA:", erro);
+        atualizarStatus("ERRO AO CARREGAR MERCADO", "#EA3943");
+    } finally {
+        carregando = false;
+    }
+}
+
+// ==========================================
+// BINANCE - WEBSOCKET MULTI-ASSET
 // ==========================================
 
 function conectarWebSocket() {
@@ -419,19 +488,27 @@ function conectarWebSocket() {
         )
     ) return;
 
-    const streams = periodos.map(p =>
-        `btcusdt@kline_${intervalosBinance[p]}`
-    ).join("/");
+    const streams = [];
 
-    atualizarStatus("CONECTANDO AO MERCADO...", "#E5A000");
+    ativos.forEach(ativo => {
+        periodos.forEach(periodo => {
+            streams.push(
+                `${ativo.simbolo.toLowerCase()}@kline_${intervalosBinance[periodo]}`
+            );
+        });
+    });
 
-    conexaoWS = new WebSocket(configuracao.websocket + streams);
+    atualizarStatus("CONECTANDO AOS MERCADOS...", "#E5A000");
+
+    conexaoWS = new WebSocket(
+        configuracao.websocket + streams.join("/")
+    );
 
     conexaoWS.onopen = () => {
         intervaloReconexao = 2000;
 
         atualizarStatus(
-            "BINANCE AO VIVO · WEBSOCKET CONECTADO",
+            "BINANCE MULTI-ASSET · AO VIVO",
             "#16C784"
         );
     };
@@ -444,21 +521,23 @@ function conectarWebSocket() {
             if (!dados?.k) return;
 
             const k = dados.k;
+            const simbolo = k.s;
 
             const periodo = Object.keys(intervalosBinance).find(
                 p => intervalosBinance[p] === k.i
             );
 
-            if (!periodo) return;
+            if (!dadosBrutos[simbolo] || !periodo) return;
 
             const novoCandle = [
                 Number(k.t), k.o, k.h, k.l, k.c, k.v,
                 Number(k.T), k.q, Number(k.n), k.V, k.Q, "0"
             ];
 
-            if (!dadosBrutos[periodo]) dadosBrutos[periodo] = [];
+            const lista = dadosBrutos[simbolo][periodo];
 
-            const lista = dadosBrutos[periodo];
+            if (!lista) return;
+
             const ultimo = lista.at(-1);
 
             if (ultimo && Number(ultimo[0]) === Number(k.t)) {
@@ -471,32 +550,32 @@ function conectarWebSocket() {
                 lista.shift();
             }
 
-            dadosDashboard.periodos[periodo] =
+            dadosDashboard[simbolo].periodos[periodo] =
                 processarCandles(lista);
 
-            if (periodo === periodoAtual) {
-                atualizarInterface(dadosDashboard.periodos[periodo]);
+            if (
+                simbolo === ativoAtual &&
+                periodo === periodoAtual &&
+                fonteAtual === "BINANCE"
+            ) {
+                atualizarInterface(
+                    dadosDashboard[simbolo].periodos[periodo]
+                );
             }
 
             atualizarTendencias();
-
-            atualizarStatus(
-                `BINANCE AO VIVO · ${new Date().toLocaleTimeString(
-                    "pt-BR",
-                    { timeZone: FUSO, hour12: false }
-                )}`,
-                "#16C784"
-            );
 
         } catch (erro) {
             console.error("Erro WebSocket:", erro);
         }
     };
 
-    conexaoWS.onerror = erro => console.error("WebSocket:", erro);
+    conexaoWS.onerror = erro => {
+        console.error("WebSocket:", erro);
+    };
 
     conexaoWS.onclose = () => {
-        atualizarStatus("CONEXÃO INTERROMPIDA · RECONEXÃO", "#E5A000");
+        atualizarStatus("BINANCE DESCONECTADA · RECONECTANDO", "#E5A000");
 
         clearTimeout(reconexaoTimer);
 
@@ -510,77 +589,156 @@ function conectarWebSocket() {
 }
 
 // ==========================================
-// CARREGAMENTO
+// EXNOVA - ADAPTADOR DE MENSAGENS
 // ==========================================
 
-async function carregarDashboard() {
-    if (carregando) return;
+// Recebe mensagens do WebSocket Exnova já conectado.
+// Não abre uma segunda sessão nem solicita credenciais.
+//
+// Formato reconhecido:
+// {
+//   name: "candle-generated",
+//   microserviceName: "quotes",
+//   msg: {
+//     active_id, size, at, from, to,
+//     open, close, max, min, volume, bid, ask
+//   }
+// }
 
-    carregando = true;
-
+function processarMensagemExnova(entrada) {
     try {
-        const resultados = await Promise.allSettled(
-            periodos.map(p => buscarPeriodo(p))
-        );
+        let evento = entrada;
 
-        let sucessos = 0;
+        if (typeof entrada === "string") {
+            evento = JSON.parse(entrada);
+        }
 
-        resultados.forEach((resultado, i) => {
-            const periodo = periodos[i];
+        if (evento?.data && typeof evento.data === "string") {
+            evento = JSON.parse(evento.data);
+        }
 
-            if (resultado.status === "fulfilled") {
-                dadosDashboard.periodos[periodo] = resultado.value;
-                sucessos++;
-            } else {
-                console.error(periodo, resultado.reason);
-            }
-        });
+        if (evento?.name !== "candle-generated") return;
 
-        if (!sucessos) throw new Error("Falha ao carregar Binance");
+        if (evento?.microserviceName !== "quotes") return;
 
-        atualizarTendencias();
+        const msg = evento.msg;
 
-        if (!dadosDashboard.periodos[periodoAtual]) {
-            selecionarPeriodo(periodos.find(
-                p => dadosDashboard.periodos[p]
-            ));
+        if (!msg) return;
+
+        const simbolo = configuracao.exnova.activeIds[
+            String(msg.active_id)
+        ];
+
+        if (!simbolo) {
+            console.warn(
+                "Exnova: active_id ainda sem correspondência:",
+                msg.active_id
+            );
+            return;
+        }
+
+        const periodo =
+            configuracao.exnova.periodosPorSize[String(msg.size)];
+
+        if (!periodo || !periodos.includes(periodo)) {
+            console.warn(
+                "Exnova: período ainda não mapeado:",
+                msg.size
+            );
+            return;
+        }
+
+        const tempo = Number(msg.from || msg.at);
+
+        const candle = {
+            tempo: tempo < 1000000000000 ? tempo * 1000 : tempo,
+            abertura: Number(msg.open),
+            maxima: Number(msg.max),
+            minima: Number(msg.min),
+            fechamento: Number(msg.close),
+            volume: Number(msg.volume || 0),
+            bid: Number(msg.bid),
+            ask: Number(msg.ask),
+            fonte: "EXNOVA"
+        };
+
+        if (
+            !Number.isFinite(candle.tempo) ||
+            !Number.isFinite(candle.fechamento)
+        ) return;
+
+        if (!dadosExnova[simbolo][periodo]) {
+            dadosExnova[simbolo][periodo] = [];
+        }
+
+        const lista = dadosExnova[simbolo][periodo];
+        const ultimo = lista.at(-1);
+
+        if (ultimo && ultimo.tempo === candle.tempo) {
+            lista[lista.length - 1] = candle;
         } else {
-            atualizarInterface(dadosDashboard.periodos[periodoAtual]);
+            lista.push(candle);
         }
 
-        const motor = document.querySelector(".cards .card:nth-child(3)");
-
-        if (motor) {
-            const h2 = motor.querySelector("h2");
-            const p = motor.querySelector("p");
-
-            if (h2) h2.textContent = "CONECTADO";
-            if (p) p.textContent = "Binance BTC/USDT";
+        while (lista.length > configuracao.quantidadeCandles) {
+            lista.shift();
         }
 
-        conectarWebSocket();
-
-        if (sucessos < 4) {
-            atualizarStatus(`DADOS PARCIAIS · ${sucessos}/4 PERÍODOS`, "#E5A000");
+        // Exibe a cotação recebida sem misturar
+        // os preços da Exnova com os da Binance.
+        if (simbolo === ativoAtual) {
+            atualizarStatus(
+                `EXNOVA RECEBENDO · ${ativos.find(a => a.simbolo === simbolo)?.nome}`,
+                "#00D6C9"
+            );
         }
 
     } catch (erro) {
-        console.error("Erro NEXORA:", erro);
-        atualizarStatus("ERRO AO CARREGAR HISTÓRICO", "#EA3943");
-    } finally {
-        carregando = false;
+        console.error("Erro ao processar Exnova:", erro);
     }
 }
 
+// Interface pública para o listener Exnova existente.
+window.NEXORA_RECEBER_EXNOVA = processarMensagemExnova;
+
 // ==========================================
-// DESENHO DOS CANDLES E SETAS
+// FONTE DOS DADOS
+// ==========================================
+
+function obterItemAtual() {
+    if (fonteAtual === "EXNOVA") {
+        const lista = dadosExnova[ativoAtual]?.[periodoAtual];
+
+        if (!lista?.length) return null;
+
+        // Converte o histórico Exnova para o formato
+        // esperado pelos indicadores.
+        const bruto = lista.map(c => [
+            c.tempo,
+            c.abertura,
+            c.maxima,
+            c.minima,
+            c.fechamento,
+            c.volume,
+            c.tempo,
+            0, 0, 0, 0, "0"
+        ]);
+
+        return processarCandles(bruto);
+    }
+
+    return dadosDashboard[ativoAtual]?.periodos[periodoAtual];
+}
+
+// ==========================================
+// GRÁFICO - CANDLES E SETAS
 // ==========================================
 
 const candlesPlugin = {
     id: "nexoraCandles",
 
     afterDraw(chart) {
-        const item = dadosDashboard.periodos?.[periodoAtual];
+        const item = obterItemAtual();
 
         if (!item?.candles) return;
 
@@ -592,7 +750,10 @@ const candlesPlugin = {
 
         if (!xs || !ys || !area) return;
 
-        const largura = Math.max(2, Math.min(12, area.width / 80 * 0.65));
+        const largura = Math.max(
+            2,
+            Math.min(12, area.width / 80 * 0.65)
+        );
 
         ctx.save();
 
@@ -601,7 +762,8 @@ const candlesPlugin = {
 
             if (x < area.left - 15 || x > area.right + 15) return;
 
-            const cor = c.fechamento >= c.abertura ? "#16C784" : "#EA3943";
+            const cor =
+                c.fechamento >= c.abertura ? "#16C784" : "#EA3943";
 
             const yAb = ys.getPixelForValue(c.abertura);
             const yFe = ys.getPixelForValue(c.fechamento);
@@ -617,6 +779,7 @@ const candlesPlugin = {
             ctx.stroke();
 
             ctx.fillStyle = cor;
+
             ctx.fillRect(
                 x - largura / 2,
                 Math.min(yAb, yFe),
@@ -624,7 +787,6 @@ const candlesPlugin = {
                 Math.max(1, Math.abs(yAb - yFe))
             );
 
-            // SETAS DE COMPRA E VENDA
             if (c.sinal) {
                 const compra = c.sinal === "COMPRA";
 
@@ -646,7 +808,7 @@ const candlesPlugin = {
 };
 
 // ==========================================
-// GRÁFICO PRINCIPAL
+// MONTAR GRÁFICO
 // ==========================================
 
 function montarGrafico(item) {
@@ -671,9 +833,7 @@ function montarGrafico(item) {
         })
     );
 
-    for (let i = 0; i < espaco; i++) {
-        labels.push("");
-    }
+    for (let i = 0; i < espaco; i++) labels.push("");
 
     const fechamentos = candles.map(c => c.fechamento);
     const medias = candles.map(c => c.mm20);
@@ -696,6 +856,9 @@ function montarGrafico(item) {
 
     if (graficoNexora) {
         graficoNexora.data.labels = labels;
+
+        graficoNexora.data.datasets[0].label =
+            ativos.find(a => a.simbolo === ativoAtual)?.nome;
 
         graficoNexora.data.datasets[0].data = dados[0];
         graficoNexora.data.datasets[1].data = dados[1];
@@ -720,7 +883,7 @@ function montarGrafico(item) {
 
             datasets: [
                 {
-                    label: "BTC/USDT",
+                    label: ativos.find(a => a.simbolo === ativoAtual)?.nome,
                     data: dados[0],
                     borderColor: "transparent",
                     pointRadius: 0,
@@ -741,8 +904,7 @@ function montarGrafico(item) {
                     borderWidth: 2,
                     borderDash: [6, 5],
                     pointRadius: 0,
-                    spanGaps: true,
-                    tension: 0
+                    spanGaps: true
                 }
             ]
         },
@@ -754,44 +916,27 @@ function montarGrafico(item) {
             maintainAspectRatio: false,
             animation: false,
 
-            interaction: {
-                intersect: false,
-                mode: "index"
-            },
-
             scales: {
                 x: {
                     type: "category",
                     offset: false,
                     min: Math.max(0, n - 80),
                     max: n + espaco - 1,
-
                     ticks: {
                         color: "#9CAABD",
                         maxTicksLimit: 10
                     },
-
-                    grid: {
-                        color: "#263447"
-                    }
+                    grid: { color: "#263447" }
                 },
-
                 y: {
-                    ticks: {
-                        color: "#9CAABD"
-                    },
-
-                    grid: {
-                        color: "#263447"
-                    }
+                    ticks: { color: "#9CAABD" },
+                    grid: { color: "#263447" }
                 }
             },
 
             plugins: {
                 legend: {
-                    labels: {
-                        color: "#FFFFFF"
-                    }
+                    labels: { color: "#FFFFFF" }
                 }
             }
         }
@@ -810,7 +955,7 @@ function criarHistorico() {
     secaoHistorico.id = "nexora-history";
 
     secaoHistorico.innerHTML = `
-        <h2>Histórico de mercado BTC/USDT</h2>
+        <h2>Histórico de mercado</h2>
         <div style="overflow-x:auto">
             <table style="width:100%">
                 <thead>
@@ -858,7 +1003,9 @@ function atualizarHistorico(item) {
             td.style.padding = "9px";
 
             td.textContent = typeof v === "number"
-                ? v.toLocaleString("pt-BR", { maximumFractionDigits: 2 })
+                ? v.toLocaleString("pt-BR", {
+                    maximumFractionDigits: 4
+                })
                 : v ?? "N/D";
 
             if (v === "COMPRA") td.style.color = "#16C784";
@@ -882,13 +1029,15 @@ function atualizarIndicadores(item) {
     const valores = [
         dados.rsi,
         dados.mm20,
-        dados.banda_inferior != null && dados.banda_superior != null
+        dados.banda_inferior != null &&
+        dados.banda_superior != null
             ? `${formatarPreco(dados.banda_inferior)} – ${formatarPreco(dados.banda_superior)}`
             : null
     ];
 
     indicadores.forEach((el, i) => {
         const strong = el.querySelector("strong");
+
         if (!strong) return;
 
         const v = valores[i];
@@ -902,7 +1051,7 @@ function atualizarIndicadores(item) {
 }
 
 // ==========================================
-// ANÁLISE E PROJEÇÃO NA TELA
+// ANÁLISE NA TELA
 // ==========================================
 
 function atualizarAnalise(item) {
@@ -924,6 +1073,9 @@ function atualizarAnalise(item) {
     box.innerHTML = `
         <h2>Análise NEXORA AI</h2>
 
+        <p>Ativo: <strong>${ativoAtual}</strong></p>
+        <p>Fonte: <strong>${fonteAtual}</strong></p>
+
         <h3 style="color:${cor}">
             ${t.seta} TENDÊNCIA ${t.direcao}
         </h3>
@@ -937,22 +1089,29 @@ function atualizarAnalise(item) {
             PROJEÇÃO: ${p?.direcao || "AGUARDANDO"}
         </h3>
 
-        <p>Variação matemática estimada: ${p?.variacao.toFixed(3) ?? "N/D"}%</p>
+        <p>
+            Variação matemática estimada:
+            ${p ? p.variacao.toFixed(3) : "N/D"}%
+        </p>
 
-        <p>Preço projetado: ${p ? formatarPreco(p.precoFinal) : "N/D"}</p>
+        <p>
+            Preço projetado:
+            ${p ? formatarPreco(p.precoFinal) : "N/D"}
+        </p>
 
         <p>
             Sinal no candle atual:
-            <strong style="color:${ultimoSinal === "COMPRA" ? "#16C784" :
-                ultimoSinal === "VENDA" ? "#EA3943" : "#E5A000"}">
+            <strong style="color:${
+                ultimoSinal === "COMPRA" ? "#16C784" :
+                ultimoSinal === "VENDA" ? "#EA3943" : "#E5A000"
+            }">
                 ${ultimoSinal || "SEM SINAL"}
             </strong>
         </p>
 
         <div class="notice">
-            Sinais e projeções são análises matemáticas experimentais.
-            Podem mudar enquanto o candle está aberto e não representam
-            recomendações de operação ou garantia de resultado.
+            Análises matemáticas experimentais.
+            Não representam garantia de resultado.
         </div>
     `;
 }
@@ -963,7 +1122,8 @@ function atualizarAnalise(item) {
 
 function atualizarTendencias() {
     periodos.forEach(p => {
-        const item = dadosDashboard.periodos[p];
+        const item =
+            dadosDashboard[ativoAtual]?.periodos[p];
 
         if (!item?.tendencia) return;
 
@@ -987,23 +1147,104 @@ function atualizarTendencias() {
 // ==========================================
 
 function atualizarInterface(item) {
+    if (!item) {
+        atualizarStatus(
+            `AGUARDANDO DADOS ${fonteAtual} · ${ativoAtual}`,
+            "#E5A000"
+        );
+        return;
+    }
+
     montarGrafico(item);
     atualizarIndicadores(item);
     atualizarAnalise(item);
     atualizarHistorico(item);
     atualizarBotoesPeriodo();
+    atualizarBotoesAtivo();
 }
+
+// ==========================================
+// SELEÇÃO DE ATIVO
+// ==========================================
+
+function selecionarAtivo(simbolo) {
+    if (!ativos.some(a => a.simbolo === simbolo)) return;
+
+    ativoAtual = simbolo;
+
+    atualizarBotoesAtivo();
+
+    if (fonteAtual === "EXNOVA") {
+        atualizarInterface(obterItemAtual());
+    } else {
+        atualizarInterface(
+            dadosDashboard[ativoAtual]?.periodos[periodoAtual]
+        );
+    }
+
+    atualizarTendencias();
+}
+
+function configurarBotoesAtivo() {
+    const titulo = document.querySelector(".panel-title");
+
+    if (!titulo || $(".nexora-assets")) return;
+
+    const seletor = document.createElement("div");
+
+    seletor.className = "nexora-assets";
+    seletor.style.cssText =
+        "display:flex;gap:7px;flex-wrap:wrap;margin:12px 0;";
+
+    ativos.forEach(ativo => {
+        const botao = document.createElement("button");
+
+        botao.type = "button";
+        botao.textContent = ativo.nome;
+        botao.dataset.asset = ativo.simbolo;
+
+        botao.style.cssText = `
+            padding:9px 13px;
+            border-radius:7px;
+            border:1px solid #263447;
+            background:#172638;
+            color:#9CAABD;
+            cursor:pointer;
+            font-weight:bold;
+        `;
+
+        botao.addEventListener("click", () => {
+            selecionarAtivo(ativo.simbolo);
+        });
+
+        seletor.appendChild(botao);
+    });
+
+    titulo.appendChild(seletor);
+}
+
+function atualizarBotoesAtivo() {
+    document.querySelectorAll("[data-asset]").forEach(botao => {
+        const ativo = botao.dataset.asset === ativoAtual;
+
+        botao.style.background = ativo ? "#00d6c9" : "#172638";
+        botao.style.color = ativo ? "#071421" : "#9CAABD";
+        botao.style.borderColor = ativo ? "#00d6c9" : "#263447";
+    });
+}
+
+// ==========================================
+// SELEÇÃO DE PERÍODO
+// ==========================================
 
 function selecionarPeriodo(p) {
-    if (!dadosDashboard.periodos?.[p]) return;
+    if (!periodos.includes(p)) return;
 
     periodoAtual = p;
-    atualizarInterface(dadosDashboard.periodos[p]);
-}
 
-// ==========================================
-// BOTÕES DE PERÍODO
-// ==========================================
+    atualizarInterface(obterItemAtual());
+    atualizarBotoesPeriodo();
+}
 
 function configurarBotoesPeriodo() {
     const titulo = document.querySelector(".panel-title");
@@ -1050,6 +1291,42 @@ function atualizarBotoesPeriodo() {
         botao.style.color = ativo ? "#071421" : "#9CAABD";
         botao.style.borderColor = ativo ? "#00d6c9" : "#263447";
     });
+}
+
+// ==========================================
+// FONTE BINANCE / EXNOVA
+// ==========================================
+
+function configurarFonte() {
+    const titulo = document.querySelector(".panel-title");
+
+    if (!titulo || $("nexora-source")) return;
+
+    const seletor = document.createElement("select");
+
+    seletor.id = "nexora-source";
+
+    seletor.innerHTML = `
+        <option value="BINANCE">BINANCE</option>
+        <option value="EXNOVA">EXNOVA</option>
+    `;
+
+    seletor.style.cssText = `
+        padding:9px;
+        margin:8px 0;
+        border-radius:7px;
+        background:#172638;
+        color:#00D6C9;
+        border:1px solid #263447;
+        font-weight:bold;
+    `;
+
+    seletor.addEventListener("change", () => {
+        fonteAtual = seletor.value;
+        atualizarInterface(obterItemAtual());
+    });
+
+    titulo.appendChild(seletor);
 }
 
 // ==========================================
@@ -1109,14 +1386,17 @@ function configurarCartoesPeriodo() {
 // ==========================================
 
 atualizarRelogio();
+
 setInterval(atualizarRelogio, 1000);
 
 configurarMenus();
 configurarCartoesPeriodo();
 configurarBotoesPeriodo();
+configurarBotoesAtivo();
+configurarFonte();
 
 carregarDashboard();
 
 // ==========================================
-// FIM NEXORA AI
+// FIM - NEXORA AI MULTI-ASSET
 // ==========================================
