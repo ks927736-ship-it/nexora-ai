@@ -1,9 +1,10 @@
 
 /* =========================================================
-   NEXORA AI — FUTURES INTELLIGENCE ENGINE V3.1
+   NEXORA AI — FUTURES INTELLIGENCE ENGINE V4
    BINANCE FUTURES REST + WEBSOCKET
-   MULTI ASSET | REAL CANDLESTICKS | MULTI TIMEFRAME
-   RECONNECT | BACKGROUND RECOVERY | AUTO SYNC
+   MULTI ASSET | MULTI TIMEFRAME
+   LIVE CANDLES | PAN | ZOOM | FUTURE SPACE
+   AUTO SYNC | RECONNECT | BACKGROUND RECOVERY
    ========================================================= */
 
 "use strict";
@@ -13,10 +14,18 @@
 const CONFIG = {
     api: "https://fapi.binance.com",
     ws: "wss://fstream.binance.com/stream?streams=",
+
     limit: 150,
+    visibleCandles: 90,
+    futureSlots: 10,
+
     refresh: 30000,
+    syncInterval: 60000,
+
     reconnectDelay: 3000,
     maxReconnectDelay: 30000,
+    watchdogInterval: 15000,
+    staleSocketLimit: 90000,
 
     assets: [
         { symbol: "BTCUSDT", name: "BTC/USDT" },
@@ -49,14 +58,20 @@ let reconnectTimer = null;
 let metricsTimer = null;
 let clockTimer = null;
 let syncTimer = null;
+let watchdogTimer = null;
 
 let requestVersion = 0;
 let socketGeneration = 0;
 let reconnectAttempts = 0;
 
 let initialized = false;
-let loadingAsset = false;
 let recovering = false;
+
+let lastSocketMessageAt = 0;
+let chartUserPanned = false;
+let chartEventsInstalled = false;
+
+// ================= AUXILIARES =================
 
 const $ = id => document.getElementById(id);
 
@@ -68,21 +83,10 @@ function getCandles(period = currentPeriod) {
     return marketData[currentAsset]?.[period] || [];
 }
 
-// ================= STATUS =================
-
-function setStatus(message, color = "#38bdf8") {
-    const el = document.querySelector(".market-status .status");
-    const dot = document.querySelector(".market-status .dot");
-
-    if (el) el.textContent = message;
-
-    if (dot) {
-        dot.style.background = color;
-        dot.style.boxShadow = `0 0 10px ${color}`;
-    }
+function setText(id, value) {
+    const el = $(id);
+    if (el) el.textContent = value;
 }
-
-// ================= FORMATADORES =================
 
 function money(value) {
     if (!Number.isFinite(value)) return "--";
@@ -108,14 +112,24 @@ function percent(value) {
 }
 
 function clock() {
-    const el = $("clock");
+    setText("clock", new Date().toLocaleTimeString("pt-BR"));
+}
 
-    if (el) {
-        el.textContent = new Date().toLocaleTimeString("pt-BR");
+// ================= STATUS =================
+
+function setStatus(message, color = "#38bdf8") {
+    const el = document.querySelector(".market-status .status");
+    const dot = document.querySelector(".market-status .dot");
+
+    if (el) el.textContent = message;
+
+    if (dot) {
+        dot.style.background = color;
+        dot.style.boxShadow = `0 0 10px ${color}`;
     }
 }
 
-// ================= SELETOR DE MOEDAS =================
+// ================= SELETOR DE ATIVOS =================
 
 function createAssetSelector() {
     const container = $("assetSelector");
@@ -150,7 +164,7 @@ function updateAssetButtons() {
         });
 }
 
-// ================= SELETOR DE PERÍODOS =================
+// ================= PERÍODOS =================
 
 function setupPeriods() {
     document.querySelectorAll("[data-period]")
@@ -179,12 +193,13 @@ function selectPeriod(period) {
     if (!CONFIG.periods[period]) return;
 
     currentPeriod = period;
+    chartUserPanned = false;
 
     updatePeriodButtons();
     renderAll();
 }
 
-// ================= BINANCE REST =================
+// ================= API BINANCE =================
 
 async function api(path) {
     const response = await fetch(CONFIG.api + path, {
@@ -192,15 +207,13 @@ async function api(path) {
     });
 
     if (!response.ok) {
-        throw new Error(
-            `Binance HTTP ${response.status}: ${path}`
-        );
+        throw new Error(`Binance HTTP ${response.status}`);
     }
 
     return response.json();
 }
 
-// ================= HISTÓRICO DE CANDLES =================
+// ================= CARREGAR CANDLES =================
 
 async function loadCandles(
     period,
@@ -233,11 +246,12 @@ async function loadCandles(
 
     const existing = marketData[symbol][period] || [];
 
-    // Preserva candles mais recentes recebidos pelo WebSocket.
+    // REST fornece o histórico.
+    // WebSocket existente tem prioridade para o candle em andamento.
     const merged = new Map();
 
-    existing.forEach(c => merged.set(c.time, c));
     incoming.forEach(c => merged.set(c.time, c));
+    existing.forEach(c => merged.set(c.time, c));
 
     marketData[symbol][period] = Array.from(merged.values())
         .sort((a, b) => a.time - b.time)
@@ -303,7 +317,7 @@ function calculateBollinger(values, period = 20) {
     };
 }
 
-// ================= MOTOR DE ANÁLISE =================
+// ================= ANÁLISE TÉCNICA =================
 
 function analyze(data) {
     if (!data || data.length < 30) return null;
@@ -417,6 +431,10 @@ const nexoraCandlePlugin = {
         data.forEach((candle, index) => {
             const px = x.getPixelForValue(index);
 
+            if (px < area.left - width || px > area.right + width) {
+                return;
+            }
+
             const high = y.getPixelForValue(candle.high);
             const low = y.getPixelForValue(candle.low);
             const open = y.getPixelForValue(candle.open);
@@ -450,16 +468,10 @@ const nexoraCandlePlugin = {
     }
 };
 
-// ================= GRÁFICO =================
+// ================= PREPARAR DADOS DO GRÁFICO =================
 
-function renderChart() {
-    const canvas = $("marketChart");
-    const data = getCandles();
-
-    if (!canvas || !window.Chart || data.length < 2) return;
-
-    const result = analyze(data);
-    if (!result) return;
+function prepareChartData(data, result) {
+    const future = CONFIG.futureSlots;
 
     const labels = data.map(c =>
         new Date(c.time).toLocaleString("pt-BR", {
@@ -470,21 +482,34 @@ function renderChart() {
         })
     );
 
-    const closes = data.map(c => c.close);
+    for (let i = 1; i <= future; i++) {
+        labels.push("+" + i);
+    }
 
-    const slope = (
-        result.ema20.at(-1) - result.ema20.at(-6)
-    ) / 5;
-
-    const projection = [
-        ...Array(data.length - 1).fill(null),
-        closes.at(-1),
-        closes.at(-1) + slope,
-        closes.at(-1) + slope * 2,
-        closes.at(-1) + slope * 3
+    const closes = [
+        ...data.map(c => c.close),
+        ...Array(future).fill(null)
     ];
 
-    labels.push("+1", "+2", "+3");
+    const ema9 = [
+        ...result.ema9,
+        ...Array(future).fill(null)
+    ];
+
+    const ema20 = [
+        ...result.ema20,
+        ...Array(future).fill(null)
+    ];
+
+    const ema50 = [
+        ...result.ema50,
+        ...Array(future).fill(null)
+    ];
+
+    const ema72 = [
+        ...result.ema72,
+        ...Array(future).fill(null)
+    ];
 
     const buyPoints = data.map((c, i) =>
         i > 0 && result.buy[i - 1] ? c.low * 0.998 : null
@@ -494,149 +519,410 @@ function renderChart() {
         i > 0 && result.sell[i - 1] ? c.high * 1.002 : null
     );
 
+    const buy = [
+        ...buyPoints,
+        ...Array(future).fill(null)
+    ];
+
+    const sell = [
+        ...sellPoints,
+        ...Array(future).fill(null)
+    ];
+
+    // Projeção visual matemática simples, não previsão validada.
+    const slope = result.ema20.length >= 6
+        ? (result.ema20.at(-1) - result.ema20.at(-6)) / 5
+        : 0;
+
+    const projection = [
+        ...Array(data.length - 1).fill(null),
+        data.at(-1).close,
+        data.at(-1).close + slope,
+        data.at(-1).close + slope * 2,
+        data.at(-1).close + slope * 3,
+        ...Array(Math.max(0, future - 3)).fill(null)
+    ];
+
+    return {
+        labels,
+        closes,
+        ema9,
+        ema20,
+        ema50,
+        ema72,
+        buy,
+        sell,
+        projection
+    };
+}
+
+// ================= CONFIGURAR INTERAÇÕES =================
+
+function installChartInteractions(canvas) {
+    if (canvas.dataset.nexoraInteractions === "true") return;
+
+    canvas.dataset.nexoraInteractions = "true";
+
+    let dragging = false;
+    let startX = 0;
+    let startMin = 0;
+    let startMax = 0;
+
+    canvas.style.cursor = "grab";
+    canvas.style.touchAction = "none";
+
+    canvas.addEventListener("pointerdown", event => {
+        if (!chart || event.button !== 0) return;
+
+        const scale = chart.scales.x;
+
+        startMin = Number(scale.min);
+        startMax = Number(scale.max);
+
+        if (!Number.isFinite(startMin) || !Number.isFinite(startMax)) {
+            return;
+        }
+
+        dragging = true;
+        startX = event.clientX;
+
+        canvas.style.cursor = "grabbing";
+
+        try {
+            canvas.setPointerCapture(event.pointerId);
+        } catch (_) {}
+    });
+
+    canvas.addEventListener("pointermove", event => {
+        if (!dragging || !chart) return;
+
+        const area = chart.chartArea;
+        const range = startMax - startMin;
+
+        if (!area || area.width <= 0 || range <= 0) return;
+
+        const dx = event.clientX - startX;
+        const shift = -(dx / area.width) * range;
+
+        const maxIndex = chart.data.labels.length - 1;
+
+        let min = startMin + shift;
+        let max = startMax + shift;
+
+        if (min < 0) {
+            max -= min;
+            min = 0;
+        }
+
+        if (max > maxIndex) {
+            min -= max - maxIndex;
+            max = maxIndex;
+        }
+
+        min = Math.max(0, min);
+
+        chart.options.scales.x.min = min;
+        chart.options.scales.x.max = max;
+
+        chartUserPanned = true;
+
+        chart.update("none");
+    });
+
+    function stopDragging() {
+        dragging = false;
+        canvas.style.cursor = "grab";
+    }
+
+    canvas.addEventListener("pointerup", stopDragging);
+    canvas.addEventListener("pointercancel", stopDragging);
+    canvas.addEventListener("lostpointercapture", stopDragging);
+
+    // Zoom com a rodinha do mouse.
+    canvas.addEventListener("wheel", event => {
+        if (!chart) return;
+
+        event.preventDefault();
+
+        const scale = chart.scales.x;
+        const area = chart.chartArea;
+
+        if (!area || area.width <= 0) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const mouseX = event.clientX - rect.left;
+
+        const anchor = scale.getValueForPixel(mouseX);
+
+        const oldMin = Number(scale.min);
+        const oldMax = Number(scale.max);
+
+        if (!Number.isFinite(oldMin) || !Number.isFinite(oldMax)) {
+            return;
+        }
+
+        const factor = event.deltaY < 0 ? 0.85 : 1.18;
+        const newMin = anchor - (anchor - oldMin) * factor;
+        const newMax = anchor + (oldMax - anchor) * factor;
+
+        const maxIndex = chart.data.labels.length - 1;
+
+        const minRange = 12;
+        const maxRange = Math.max(minRange, maxIndex);
+
+        let min = newMin;
+        let max = newMax;
+
+        if (max - min < minRange) {
+            const middle = (min + max) / 2;
+            min = middle - minRange / 2;
+            max = middle + minRange / 2;
+        }
+
+        if (max - min > maxRange) {
+            min = Math.max(0, maxIndex - CONFIG.visibleCandles);
+            max = maxIndex;
+        }
+
+        if (min < 0) {
+            max -= min;
+            min = 0;
+        }
+
+        if (max > maxIndex) {
+            min -= max - maxIndex;
+            max = maxIndex;
+        }
+
+        chart.options.scales.x.min = Math.max(0, min);
+        chart.options.scales.x.max = Math.min(maxIndex, max);
+
+        chartUserPanned = true;
+
+        chart.update("none");
+    }, { passive: false });
+
+    // Duplo clique retorna ao acompanhamento do candle mais recente.
+    canvas.addEventListener("dblclick", () => {
+        chartUserPanned = false;
+        resetChartView();
+    });
+}
+
+function resetChartView() {
+    if (!chart) return;
+
+    const count = chart.$nexoraCandles?.length || 0;
+    const maxIndex = chart.data.labels.length - 1;
+
+    chart.options.scales.x.min = Math.max(
+        0,
+        count - CONFIG.visibleCandles
+    );
+
+    chart.options.scales.x.max = maxIndex;
+
+    chart.update("none");
+}
+
+// ================= ATUALIZAR GRÁFICO =================
+
+function renderChart() {
+    const canvas = $("marketChart");
+    const data = getCandles();
+
+    if (!canvas || !window.Chart || data.length < 2) return;
+
+    const result = analyze(data);
+    if (!result) return;
+
+    const prepared = prepareChartData(data, result);
+
     const maxPrice = Math.max(...data.map(c => c.high));
     const minPrice = Math.min(...data.map(c => c.low));
 
     const padding = (maxPrice - minPrice) * 0.08 || maxPrice * 0.01;
 
-    if (chart) {
-        chart.destroy();
-        chart = null;
-    }
+    const datasets = [
+        {
+            label: "Preço",
+            data: prepared.closes,
+            borderColor: "transparent",
+            pointRadius: 0,
+            showLine: false
+        },
+        {
+            label: "EMA 9",
+            data: prepared.ema9,
+            borderColor: "#facc15",
+            borderWidth: 1,
+            pointRadius: 0,
+            tension: 0
+        },
+        {
+            label: "EMA 20",
+            data: prepared.ema20,
+            borderColor: "#a78bfa",
+            borderWidth: 1.5,
+            pointRadius: 0,
+            tension: 0
+        },
+        {
+            label: "EMA 50",
+            data: prepared.ema50,
+            borderColor: "#fb923c",
+            borderWidth: 1,
+            pointRadius: 0
+        },
+        {
+            label: "EMA 72",
+            data: prepared.ema72,
+            borderColor: "#64748b",
+            borderWidth: 1,
+            pointRadius: 0
+        },
+        {
+            label: "ALTA",
+            data: prepared.buy,
+            showLine: false,
+            pointStyle: "triangle",
+            pointRadius: 7,
+            backgroundColor: "#22c55e"
+        },
+        {
+            label: "BAIXA",
+            data: prepared.sell,
+            showLine: false,
+            pointStyle: "triangle",
+            pointRotation: 180,
+            pointRadius: 7,
+            backgroundColor: "#ef4444"
+        },
+        {
+            label: "Projeção matemática",
+            data: prepared.projection,
+            borderColor: "#22d3ee",
+            borderDash: [5, 5],
+            borderWidth: 2,
+            pointRadius: 2,
+            spanGaps: false,
+            tension: 0
+        }
+    ];
 
     if (!Chart.registry.plugins.get("nexoraCandles")) {
         Chart.register(nexoraCandlePlugin);
     }
 
-    chart = new Chart(canvas, {
-        type: "line",
+    if (!chart) {
+        chart = new Chart(canvas, {
+            type: "line",
 
-        data: {
-            labels,
+            data: {
+                labels: prepared.labels,
+                datasets
+            },
 
-            datasets: [
-                {
-                    label: "Preço",
-                    data: closes,
-                    borderColor: "transparent",
-                    pointRadius: 0,
-                    showLine: false
-                },
-                {
-                    label: "EMA 9",
-                    data: [...result.ema9, null, null, null],
-                    borderColor: "#facc15",
-                    borderWidth: 1,
-                    pointRadius: 0,
-                    tension: 0
-                },
-                {
-                    label: "EMA 20",
-                    data: [...result.ema20, null, null, null],
-                    borderColor: "#a78bfa",
-                    borderWidth: 1.5,
-                    pointRadius: 0,
-                    tension: 0
-                },
-                {
-                    label: "EMA 50",
-                    data: [...result.ema50, null, null, null],
-                    borderColor: "#fb923c",
-                    borderWidth: 1,
-                    pointRadius: 0
-                },
-                {
-                    label: "EMA 72",
-                    data: [...result.ema72, null, null, null],
-                    borderColor: "#64748b",
-                    borderWidth: 1,
-                    pointRadius: 0
-                },
-                {
-                    label: "ALTA",
-                    data: [...buyPoints, null, null, null],
-                    showLine: false,
-                    pointStyle: "triangle",
-                    pointRadius: 7,
-                    backgroundColor: "#22c55e"
-                },
-                {
-                    label: "BAIXA",
-                    data: [...sellPoints, null, null, null],
-                    showLine: false,
-                    pointStyle: "triangle",
-                    pointRotation: 180,
-                    pointRadius: 7,
-                    backgroundColor: "#ef4444"
-                },
-                {
-                    label: "Projeção matemática",
-                    data: projection,
-                    borderColor: "#22d3ee",
-                    borderDash: [5, 5],
-                    borderWidth: 2,
-                    pointRadius: 2,
-                    spanGaps: false,
-                    tension: 0
-                }
-            ]
-        },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                animation: false,
 
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            animation: false,
+                interaction: {
+                    intersect: false,
+                    mode: "index"
+                },
 
-            plugins: {
-                legend: {
-                    labels: {
-                        color: "#cbd5e1",
-                        usePointStyle: true
+                plugins: {
+                    legend: {
+                        labels: {
+                            color: "#cbd5e1",
+                            usePointStyle: true
+                        }
+                    },
+
+                    tooltip: {
+                        callbacks: {
+                            label(context) {
+                                return context.dataset.label + ": " +
+                                    money(context.parsed.y);
+                            }
+                        }
                     }
                 },
 
-                tooltip: {
-                    callbacks: {
-                        label(context) {
-                            return context.dataset.label + ": " +
-                                money(context.parsed.y);
+                scales: {
+                    x: {
+                        type: "category",
+                        min: Math.max(0, data.length - CONFIG.visibleCandles),
+                        max: prepared.labels.length - 1,
+
+                        ticks: {
+                            color: "#94a3b8",
+                            maxTicksLimit: 9,
+                            autoSkip: true
+                        },
+
+                        grid: {
+                            color: "rgba(148,163,184,.07)"
+                        }
+                    },
+
+                    y: {
+                        position: "right",
+                        min: minPrice - padding,
+                        max: maxPrice + padding,
+
+                        ticks: {
+                            color: "#94a3b8",
+                            callback: value => money(value)
+                        },
+
+                        grid: {
+                            color: "rgba(148,163,184,.08)"
                         }
                     }
                 }
-            },
-
-            scales: {
-                x: {
-                    ticks: {
-                        color: "#94a3b8",
-                        maxTicksLimit: 9
-                    },
-                    grid: {
-                        color: "rgba(148,163,184,.07)"
-                    }
-                },
-
-                y: {
-                    position: "right",
-                    min: minPrice - padding,
-                    max: maxPrice + padding,
-                    ticks: {
-                        color: "#94a3b8",
-                        callback: value => money(value)
-                    },
-                    grid: {
-                        color: "rgba(148,163,184,.08)"
-                    }
-                }
             }
+        });
+
+        installChartInteractions(canvas);
+
+    } else {
+        const oldMin = Number(chart.options.scales.x.min);
+        const oldMax = Number(chart.options.scales.x.max);
+
+        chart.data.labels = prepared.labels;
+        chart.data.datasets = datasets;
+
+        chart.options.scales.y.min = minPrice - padding;
+        chart.options.scales.y.max = maxPrice + padding;
+
+        if (!chartUserPanned || !Number.isFinite(oldMin) || !Number.isFinite(oldMax)) {
+            chart.options.scales.x.min = Math.max(
+                0,
+                data.length - CONFIG.visibleCandles
+            );
+
+            chart.options.scales.x.max = prepared.labels.length - 1;
+        } else {
+            // Preserva a posição escolhida pelo usuário.
+            const oldRange = oldMax - oldMin;
+
+            chart.options.scales.x.min = Math.max(0, oldMin);
+            chart.options.scales.x.max = Math.min(
+                prepared.labels.length - 1,
+                oldMin + oldRange
+            );
         }
-    });
+    }
 
     chart.$nexoraCandles = data;
+
     chart.update("none");
 }
 
-// ================= INDICADORES =================
+// ================= INDICADORES NA TELA =================
 
 function updateIndicators() {
     const data = getCandles();
@@ -677,6 +963,7 @@ function updateTrends() {
 
         if (el) {
             el.textContent = arrow;
+
             el.style.color =
                 result.direction === "ALTA" ? "#22c55e" :
                 result.direction === "BAIXA" ? "#ef4444" :
@@ -784,12 +1071,7 @@ function updateAnalysis() {
     `;
 }
 
-// ================= AUXILIAR =================
-
-function setText(id, value) {
-    const el = $(id);
-    if (el) el.textContent = value;
-}
+// ================= RENDER GERAL =================
 
 function renderAll() {
     const asset = getAsset();
@@ -808,11 +1090,10 @@ function renderAll() {
     updateTrends();
     updateHistory();
     updateAnalysis();
-
     updatePeriodButtons();
 }
 
-// ================= DADOS FUTURES =================
+// ================= MÉTRICAS FUTURES =================
 
 async function loadMetrics() {
     const symbol = currentAsset;
@@ -863,7 +1144,7 @@ async function loadMetrics() {
     renderMetrics();
 }
 
-// ================= MOSTRAR FUTURES =================
+// ================= MOSTRAR MÉTRICAS =================
 
 function renderMetrics() {
     const m = marketMetrics[currentAsset] || {};
@@ -903,7 +1184,7 @@ function renderMetrics() {
     updateAnalysis();
 }
 
-// ================= FECHAR SOCKET COM SEGURANÇA =================
+// ================= SOCKET =================
 
 function closeSocket() {
     socketGeneration++;
@@ -911,7 +1192,6 @@ function closeSocket() {
     if (socket) {
         const oldSocket = socket;
 
-        // Impede que o fechamento intencional dispare reconexão.
         oldSocket.onclose = null;
         oldSocket.onopen = null;
         oldSocket.onmessage = null;
@@ -931,11 +1211,10 @@ function closeSocket() {
     reconnectTimer = null;
 }
 
-// ================= AGENDAR RECONEXÃO =================
+// ================= RECONEXÃO =================
 
 function scheduleReconnect() {
-    if (document.hidden) return;
-    if (reconnectTimer) return;
+    if (document.hidden || reconnectTimer) return;
 
     const delay = Math.min(
         CONFIG.reconnectDelay * Math.pow(2, reconnectAttempts),
@@ -948,12 +1227,11 @@ function scheduleReconnect() {
 
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-
         recoverConnection();
     }, delay);
 }
 
-// ================= CONECTAR WEBSOCKET =================
+// ================= WEBSOCKET =================
 
 function connectSocket() {
     if (document.hidden) return;
@@ -999,6 +1277,7 @@ function connectSocket() {
         if (generation !== socketGeneration) return;
 
         reconnectAttempts = 0;
+        lastSocketMessageAt = Date.now();
 
         setStatus("BINANCE FUTURES CONECTADA", "#22c55e");
 
@@ -1008,6 +1287,8 @@ function connectSocket() {
     newSocket.onmessage = event => {
         if (generation !== socketGeneration) return;
         if (symbol !== currentAsset) return;
+
+        lastSocketMessageAt = Date.now();
 
         try {
             const packet = JSON.parse(event.data);
@@ -1033,12 +1314,10 @@ function connectSocket() {
             };
 
             marketData[symbol] ??= {};
+            marketData[symbol][period] ??= [];
 
             const list = marketData[symbol][period];
 
-            if (!list) return;
-
-            const lastIndex = list.length - 1;
             const existingIndex = list.findIndex(
                 c => c.time === candle.time
             );
@@ -1046,8 +1325,8 @@ function connectSocket() {
             if (existingIndex !== -1) {
                 list[existingIndex] = candle;
             } else if (
-                list.length &&
-                candle.time > list[lastIndex].time
+                !list.length ||
+                candle.time > list[list.length - 1].time
             ) {
                 list.push(candle);
 
@@ -1069,7 +1348,6 @@ function connectSocket() {
 
     newSocket.onerror = error => {
         if (generation !== socketGeneration) return;
-
         console.error("WebSocket:", error);
     };
 
@@ -1086,7 +1364,30 @@ function connectSocket() {
     };
 }
 
-// ================= RECUPERAR DADOS =================
+// ================= WATCHDOG DO SOCKET =================
+
+function startSocketWatchdog() {
+    clearInterval(watchdogTimer);
+
+    watchdogTimer = setInterval(() => {
+        if (document.hidden) return;
+
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        const elapsed = Date.now() - lastSocketMessageAt;
+
+        if (lastSocketMessageAt && elapsed > CONFIG.staleSocketLimit) {
+            console.warn("NEXORA: WebSocket sem mensagens recentes.");
+
+            closeSocket();
+            recoverConnection();
+        }
+    }, CONFIG.watchdogInterval);
+}
+
+// ================= RECUPERAÇÃO =================
 
 async function recoverConnection() {
     if (recovering || document.hidden) return;
@@ -1129,7 +1430,7 @@ async function recoverConnection() {
     }
 }
 
-// ================= SINCRONIZAÇÃO PERIÓDICA =================
+// ================= SINCRONIZAÇÃO =================
 
 async function syncCandles() {
     if (document.hidden || recovering) return;
@@ -1137,10 +1438,8 @@ async function syncCandles() {
     const symbol = currentAsset;
     const version = requestVersion;
 
-    const periods = Object.keys(CONFIG.periods);
-
     const results = await Promise.allSettled(
-        periods.map(period =>
+        Object.keys(CONFIG.periods).map(period =>
             loadCandles(period, version, symbol)
         )
     );
@@ -1163,17 +1462,14 @@ function setupVisibilityRecovery() {
 
         console.log("NEXORA: aba restaurada.");
 
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-
-        // Reinicia o socket e sincroniza os candles.
         closeSocket();
-
         recoverConnection();
     });
 
     window.addEventListener("online", () => {
-        console.log("NEXORA: conexão de internet restaurada.");
+        console.log("NEXORA: internet restaurada.");
+
+        closeSocket();
         recoverConnection();
     });
 
@@ -1192,13 +1488,11 @@ function setupVisibilityRecovery() {
     });
 }
 
-// ================= TROCAR MOEDA =================
+// ================= TROCAR ATIVO =================
 
 async function selectAsset(symbol) {
     if (!CONFIG.assets.some(a => a.symbol === symbol)) return;
-    if (symbol === currentAsset || loadingAsset) return;
-
-    loadingAsset = true;
+    if (symbol === currentAsset) return;
 
     requestVersion++;
 
@@ -1209,39 +1503,36 @@ async function selectAsset(symbol) {
     currentAsset = symbol;
     marketData[currentAsset] = {};
 
+    chartUserPanned = false;
+
     updateAssetButtons();
 
     setText("assetName", getAsset().name);
 
     setStatus("CARREGANDO " + getAsset().name, "#f59e0b");
 
-    try {
-        const results = await Promise.allSettled(
-            Object.keys(CONFIG.periods).map(period =>
-                loadCandles(period, version, symbol)
-            )
-        );
+    const results = await Promise.allSettled(
+        Object.keys(CONFIG.periods).map(period =>
+            loadCandles(period, version, symbol)
+        )
+    );
 
-        if (version !== requestVersion) return;
+    if (version !== requestVersion || symbol !== currentAsset) return;
 
-        const successful = results.filter(
-            r => r.status === "fulfilled"
-        ).length;
+    const successful = results.filter(
+        r => r.status === "fulfilled"
+    ).length;
 
-        if (successful > 0) {
-            renderAll();
+    if (successful > 0) {
+        renderAll();
 
-            await loadMetrics();
+        await loadMetrics();
 
-            if (!document.hidden) {
-                connectSocket();
-            }
-        } else {
-            setStatus("ERRO AO CARREGAR ATIVO", "#ef4444");
+        if (!document.hidden) {
+            connectSocket();
         }
-
-    } finally {
-        loadingAsset = false;
+    } else {
+        setStatus("ERRO AO CARREGAR ATIVO", "#ef4444");
     }
 }
 
@@ -1310,9 +1601,11 @@ async function initializeNexora() {
 
     syncTimer = setInterval(() => {
         syncCandles();
-    }, 60000);
+    }, CONFIG.syncInterval);
 
-    console.log("NEXORA AI V3.1 inicializada.");
+    startSocketWatchdog();
+
+    console.log("NEXORA AI V4 inicializada.");
 }
 
 // ================= EXECUÇÃO =================
