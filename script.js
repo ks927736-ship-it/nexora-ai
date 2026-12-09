@@ -1,8 +1,9 @@
 
 /* =========================================================
-   NEXORA AI — FUTURES INTELLIGENCE ENGINE V3
+   NEXORA AI — FUTURES INTELLIGENCE ENGINE V3.1
    BINANCE FUTURES REST + WEBSOCKET
    MULTI ASSET | REAL CANDLESTICKS | MULTI TIMEFRAME
+   RECONNECT | BACKGROUND RECOVERY | AUTO SYNC
    ========================================================= */
 
 "use strict";
@@ -14,6 +15,8 @@ const CONFIG = {
     ws: "wss://fstream.binance.com/stream?streams=",
     limit: 150,
     refresh: 30000,
+    reconnectDelay: 3000,
+    maxReconnectDelay: 30000,
 
     assets: [
         { symbol: "BTCUSDT", name: "BTC/USDT" },
@@ -38,11 +41,22 @@ let currentPeriod = "5M";
 
 let marketData = {};
 let marketMetrics = {};
+
 let chart = null;
 let socket = null;
+
 let reconnectTimer = null;
 let metricsTimer = null;
+let clockTimer = null;
+let syncTimer = null;
+
 let requestVersion = 0;
+let socketGeneration = 0;
+let reconnectAttempts = 0;
+
+let initialized = false;
+let loadingAsset = false;
+let recovering = false;
 
 const $ = id => document.getElementById(id);
 
@@ -94,9 +108,10 @@ function percent(value) {
 }
 
 function clock() {
-    if ($("clock")) {
-        $("clock").textContent =
-            new Date().toLocaleTimeString("pt-BR");
+    const el = $("clock");
+
+    if (el) {
+        el.textContent = new Date().toLocaleTimeString("pt-BR");
     }
 }
 
@@ -130,14 +145,8 @@ function updateAssetButtons() {
             const active = button.dataset.symbol === currentAsset;
 
             button.classList.toggle("active", active);
-
-            button.style.background = active
-                ? "#2563eb"
-                : "";
-
-            button.style.color = active
-                ? "#ffffff"
-                : "";
+            button.style.background = active ? "#2563eb" : "";
+            button.style.color = active ? "#ffffff" : "";
         });
 }
 
@@ -146,6 +155,10 @@ function updateAssetButtons() {
 function setupPeriods() {
     document.querySelectorAll("[data-period]")
         .forEach(button => {
+            if (button.dataset.nexoraBound === "true") return;
+
+            button.dataset.nexoraBound = "true";
+
             button.addEventListener("click", () => {
                 selectPeriod(button.dataset.period);
             });
@@ -168,14 +181,15 @@ function selectPeriod(period) {
     currentPeriod = period;
 
     updatePeriodButtons();
-
     renderAll();
 }
 
 // ================= BINANCE REST =================
 
 async function api(path) {
-    const response = await fetch(CONFIG.api + path);
+    const response = await fetch(CONFIG.api + path, {
+        cache: "no-store"
+    });
 
     if (!response.ok) {
         throw new Error(
@@ -188,19 +202,25 @@ async function api(path) {
 
 // ================= HISTÓRICO DE CANDLES =================
 
-async function loadCandles(period, version = requestVersion) {
+async function loadCandles(
+    period,
+    version = requestVersion,
+    symbol = currentAsset
+) {
     const interval = CONFIG.periods[period];
 
     const data = await api(
-        `/fapi/v1/klines?symbol=${currentAsset}` +
+        `/fapi/v1/klines?symbol=${symbol}` +
         `&interval=${interval}&limit=${CONFIG.limit}`
     );
 
-    if (version !== requestVersion) return;
+    if (version !== requestVersion || symbol !== currentAsset) {
+        return;
+    }
 
-    marketData[currentAsset] ??= {};
+    marketData[symbol] ??= {};
 
-    marketData[currentAsset][period] = data.map(k => ({
+    const incoming = data.map(k => ({
         time: Number(k[0]),
         open: Number(k[1]),
         high: Number(k[2]),
@@ -210,6 +230,18 @@ async function loadCandles(period, version = requestVersion) {
         closeTime: Number(k[6]),
         closed: Date.now() >= Number(k[6])
     }));
+
+    const existing = marketData[symbol][period] || [];
+
+    // Preserva candles mais recentes recebidos pelo WebSocket.
+    const merged = new Map();
+
+    existing.forEach(c => merged.set(c.time, c));
+    incoming.forEach(c => merged.set(c.time, c));
+
+    marketData[symbol][period] = Array.from(merged.values())
+        .sort((a, b) => a.time - b.time)
+        .slice(-CONFIG.limit);
 }
 
 // ================= INDICADORES =================
@@ -218,7 +250,6 @@ function calculateEMA(values, period) {
     if (!values.length) return [];
 
     const multiplier = 2 / (period + 1);
-
     let previous = values[0];
 
     return values.map((value, index) => {
@@ -244,7 +275,6 @@ function calculateRSI(values, period = 14) {
     }
 
     if (losses === 0) return 100;
-
     if (gains === 0) return 0;
 
     const rs = gains / losses;
@@ -290,7 +320,6 @@ function analyze(data) {
     const bb = calculateBollinger(closes);
 
     let score = 50;
-
     const last = data.length - 1;
 
     if (ema9[last] > ema20[last]) score += 12;
@@ -308,8 +337,7 @@ function analyze(data) {
     if (rsi > 50 && rsi < 70) score += 5;
     else if (rsi < 50 && rsi > 30) score -= 5;
 
-    const avgVolume = volumes
-        .slice(-20)
+    const avgVolume = volumes.slice(-20)
         .reduce((a, b) => a + b, 0) / 20;
 
     if (data[last].volume > avgVolume) {
@@ -322,8 +350,6 @@ function analyze(data) {
 
     if (score >= 60) direction = "ALTA";
     if (score <= 40) direction = "BAIXA";
-
-    // Cruzamentos das médias para marcações históricas.
 
     const buy = [];
     const sell = [];
@@ -354,10 +380,7 @@ function analyze(data) {
     };
 }
 
-// ================= DESENHO REAL DOS CANDLES =================
-
-// Plugin próprio: desenha OHLC diretamente no canvas Chart.js.
-// Não depende de plugin financeiro externo.
+// ================= PLUGIN DE CANDLES =================
 
 const nexoraCandlePlugin = {
     id: "nexoraCandles",
@@ -402,7 +425,6 @@ const nexoraCandlePlugin = {
             const bullish = candle.close >= candle.open;
             const color = bullish ? "#22c55e" : "#ef4444";
 
-            // Pavio
             ctx.strokeStyle = color;
             ctx.lineWidth = 1.4;
 
@@ -411,7 +433,6 @@ const nexoraCandlePlugin = {
             ctx.lineTo(px, low);
             ctx.stroke();
 
-            // Corpo
             ctx.fillStyle = color;
 
             const top = Math.min(open, close);
@@ -429,7 +450,7 @@ const nexoraCandlePlugin = {
     }
 };
 
-// ================= PREPARAÇÃO DO GRÁFICO =================
+// ================= GRÁFICO =================
 
 function renderChart() {
     const canvas = $("marketChart");
@@ -438,7 +459,6 @@ function renderChart() {
     if (!canvas || !window.Chart || data.length < 2) return;
 
     const result = analyze(data);
-
     if (!result) return;
 
     const labels = data.map(c =>
@@ -452,7 +472,6 @@ function renderChart() {
 
     const closes = data.map(c => c.close);
 
-    // Projeção matemática curta baseada na inclinação da EMA20.
     const slope = (
         result.ema20.at(-1) - result.ema20.at(-6)
     ) / 5;
@@ -480,7 +499,10 @@ function renderChart() {
 
     const padding = (maxPrice - minPrice) * 0.08 || maxPrice * 0.01;
 
-    if (chart) chart.destroy();
+    if (chart) {
+        chart.destroy();
+        chart = null;
+    }
 
     if (!Chart.registry.plugins.get("nexoraCandles")) {
         Chart.register(nexoraCandlePlugin);
@@ -614,7 +636,7 @@ function renderChart() {
     chart.update("none");
 }
 
-// ================= INDICADORES NA INTERFACE =================
+// ================= INDICADORES =================
 
 function updateIndicators() {
     const data = getCandles();
@@ -638,12 +660,11 @@ function updateIndicators() {
     );
 }
 
-// ================= TENDÊNCIA MULTI TIMEFRAME =================
+// ================= TENDÊNCIAS =================
 
 function updateTrends() {
     Object.keys(CONFIG.periods).forEach(period => {
-        const data = getCandles(period);
-        const result = analyze(data);
+        const result = analyze(getCandles(period));
 
         if (!result) return;
 
@@ -676,7 +697,6 @@ function updateHistory() {
     if (!body) return;
 
     const data = getCandles();
-
     if (!data.length) return;
 
     body.innerHTML = "";
@@ -710,7 +730,7 @@ function updateHistory() {
     });
 }
 
-// ================= ANÁLISE INTELIGENTE =================
+// ================= ANÁLISE =================
 
 function updateAnalysis() {
     const el = $("analysisContent");
@@ -757,15 +777,14 @@ function updateAnalysis() {
         </div>
 
         <p>
-            O score representa a combinação de condições
-            técnicas observadas no histórico recente.
-            Não é uma probabilidade estatística validada
-            de alta ou baixa.
+            O score representa condições técnicas observadas
+            no histórico recente. Não é uma probabilidade
+            estatística validada de alta ou baixa.
         </p>
     `;
 }
 
-// ================= AUXILIAR INTERFACE =================
+// ================= AUXILIAR =================
 
 function setText(id, value) {
     const el = $(id);
@@ -774,11 +793,15 @@ function setText(id, value) {
 
 function renderAll() {
     const asset = getAsset();
+    if (!asset) return;
 
     setText("assetName", asset.name);
 
     const badge = document.querySelector(".chart-badge");
-    if (badge) badge.textContent = `${currentAsset} PERPETUAL`;
+
+    if (badge) {
+        badge.textContent = `${currentAsset} PERPETUAL`;
+    }
 
     renderChart();
     updateIndicators();
@@ -802,19 +825,12 @@ async function loadMetrics() {
         api(`/futures/data/globalLongShortAccountRatio?symbol=${symbol}&period=5m&limit=1`)
     ]);
 
-    if (version !== requestVersion) return;
+    if (version !== requestVersion || symbol !== currentAsset) return;
 
-    const ticker = jobs[0].status === "fulfilled"
-        ? jobs[0].value : null;
-
-    const oi = jobs[1].status === "fulfilled"
-        ? jobs[1].value : null;
-
-    const funding = jobs[2].status === "fulfilled"
-        ? jobs[2].value : null;
-
-    const ratio = jobs[3].status === "fulfilled"
-        ? jobs[3].value : null;
+    const ticker = jobs[0].status === "fulfilled" ? jobs[0].value : null;
+    const oi = jobs[1].status === "fulfilled" ? jobs[1].value : null;
+    const funding = jobs[2].status === "fulfilled" ? jobs[2].value : null;
+    const ratio = jobs[3].status === "fulfilled" ? jobs[3].value : null;
 
     const previous = marketMetrics[symbol] || {};
 
@@ -847,7 +863,7 @@ async function loadMetrics() {
     renderMetrics();
 }
 
-// ================= MOSTRAR DADOS FUTURES =================
+// ================= MOSTRAR FUTURES =================
 
 function renderMetrics() {
     const m = marketMetrics[currentAsset] || {};
@@ -877,7 +893,8 @@ function renderMetrics() {
     const change = $("priceChange");
 
     if (change && Number.isFinite(m.change)) {
-        change.textContent = `${m.change >= 0 ? "+" : ""}${m.change.toFixed(2)}% em 24h`;
+        change.textContent =
+            `${m.change >= 0 ? "+" : ""}${m.change.toFixed(2)}% em 24h`;
 
         change.style.color =
             m.change >= 0 ? "#22c55e" : "#ef4444";
@@ -886,30 +903,112 @@ function renderMetrics() {
     updateAnalysis();
 }
 
-// ================= WEBSOCKET =================
+// ================= FECHAR SOCKET COM SEGURANÇA =================
 
-function connectSocket() {
-    clearTimeout(reconnectTimer);
+function closeSocket() {
+    socketGeneration++;
 
     if (socket) {
-        socket.onclose = null;
-        socket.close();
+        const oldSocket = socket;
+
+        // Impede que o fechamento intencional dispare reconexão.
+        oldSocket.onclose = null;
+        oldSocket.onopen = null;
+        oldSocket.onmessage = null;
+        oldSocket.onerror = null;
+
+        if (
+            oldSocket.readyState === WebSocket.OPEN ||
+            oldSocket.readyState === WebSocket.CONNECTING
+        ) {
+            oldSocket.close();
+        }
+
+        socket = null;
     }
+
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+}
+
+// ================= AGENDAR RECONEXÃO =================
+
+function scheduleReconnect() {
+    if (document.hidden) return;
+    if (reconnectTimer) return;
+
+    const delay = Math.min(
+        CONFIG.reconnectDelay * Math.pow(2, reconnectAttempts),
+        CONFIG.maxReconnectDelay
+    );
+
+    reconnectAttempts++;
+
+    setStatus("RECONECTANDO BINANCE...", "#f59e0b");
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+
+        recoverConnection();
+    }, delay);
+}
+
+// ================= CONECTAR WEBSOCKET =================
+
+function connectSocket() {
+    if (document.hidden) return;
+
+    if (
+        socket &&
+        (
+            socket.readyState === WebSocket.OPEN ||
+            socket.readyState === WebSocket.CONNECTING
+        )
+    ) {
+        return;
+    }
+
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+
+    const generation = ++socketGeneration;
+    const symbol = currentAsset;
 
     const streams = Object.values(CONFIG.periods)
         .map(interval =>
-            `${currentAsset.toLowerCase()}@kline_${interval}`
+            `${symbol.toLowerCase()}@kline_${interval}`
         );
 
-    socket = new WebSocket(
-        CONFIG.ws + streams.join("/")
-    );
+    let newSocket;
 
-    socket.onopen = () => {
+    try {
+        newSocket = new WebSocket(
+            CONFIG.ws + streams.join("/")
+        );
+    } catch (error) {
+        console.error("Erro criando WebSocket:", error);
+        scheduleReconnect();
+        return;
+    }
+
+    socket = newSocket;
+
+    setStatus("CONECTANDO BINANCE FUTURES...", "#f59e0b");
+
+    newSocket.onopen = () => {
+        if (generation !== socketGeneration) return;
+
+        reconnectAttempts = 0;
+
         setStatus("BINANCE FUTURES CONECTADA", "#22c55e");
+
+        console.log("NEXORA: WebSocket conectado:", symbol);
     };
 
-    socket.onmessage = event => {
+    newSocket.onmessage = event => {
+        if (generation !== socketGeneration) return;
+        if (symbol !== currentAsset) return;
+
         try {
             const packet = JSON.parse(event.data);
             const k = packet.data?.k;
@@ -933,17 +1032,23 @@ function connectSocket() {
                 closed: Boolean(k.x)
             };
 
-            marketData[currentAsset] ??= {};
+            marketData[symbol] ??= {};
 
-            const list = marketData[currentAsset][period];
+            const list = marketData[symbol][period];
 
             if (!list) return;
 
             const lastIndex = list.length - 1;
+            const existingIndex = list.findIndex(
+                c => c.time === candle.time
+            );
 
-            if (list[lastIndex].time === candle.time) {
-                list[lastIndex] = candle;
-            } else {
+            if (existingIndex !== -1) {
+                list[existingIndex] = candle;
+            } else if (
+                list.length &&
+                candle.time > list[lastIndex].time
+            ) {
                 list.push(candle);
 
                 if (list.length > CONFIG.limit) {
@@ -962,31 +1067,146 @@ function connectSocket() {
         }
     };
 
-    socket.onerror = error => {
+    newSocket.onerror = error => {
+        if (generation !== socketGeneration) return;
+
         console.error("WebSocket:", error);
     };
 
-    socket.onclose = () => {
-        if (!document.hidden) {
-            setStatus("RECONECTANDO FUTURES...", "#f59e0b");
+    newSocket.onclose = () => {
+        if (generation !== socketGeneration) return;
+
+        if (socket === newSocket) {
+            socket = null;
         }
 
-        reconnectTimer = setTimeout(() => {
-            connectSocket();
-        }, 5000);
+        if (!document.hidden) {
+            scheduleReconnect();
+        }
     };
+}
+
+// ================= RECUPERAR DADOS =================
+
+async function recoverConnection() {
+    if (recovering || document.hidden) return;
+
+    recovering = true;
+
+    const symbol = currentAsset;
+    const version = requestVersion;
+
+    setStatus("SINCRONIZANDO MERCADO...", "#f59e0b");
+
+    try {
+        const results = await Promise.allSettled(
+            Object.keys(CONFIG.periods).map(period =>
+                loadCandles(period, version, symbol)
+            )
+        );
+
+        if (version !== requestVersion || symbol !== currentAsset) {
+            return;
+        }
+
+        const successful = results.some(
+            result => result.status === "fulfilled"
+        );
+
+        if (successful) {
+            renderAll();
+            await loadMetrics();
+        }
+
+    } catch (error) {
+        console.error("Erro recuperando dados:", error);
+    } finally {
+        recovering = false;
+    }
+
+    if (!document.hidden && symbol === currentAsset) {
+        connectSocket();
+    }
+}
+
+// ================= SINCRONIZAÇÃO PERIÓDICA =================
+
+async function syncCandles() {
+    if (document.hidden || recovering) return;
+
+    const symbol = currentAsset;
+    const version = requestVersion;
+
+    const periods = Object.keys(CONFIG.periods);
+
+    const results = await Promise.allSettled(
+        periods.map(period =>
+            loadCandles(period, version, symbol)
+        )
+    );
+
+    if (version !== requestVersion || symbol !== currentAsset) return;
+
+    if (results.some(r => r.status === "fulfilled")) {
+        renderAll();
+    }
+}
+
+// ================= VISIBILIDADE DA ABA =================
+
+function setupVisibilityRecovery() {
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            console.log("NEXORA: aba em segundo plano.");
+            return;
+        }
+
+        console.log("NEXORA: aba restaurada.");
+
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+
+        // Reinicia o socket e sincroniza os candles.
+        closeSocket();
+
+        recoverConnection();
+    });
+
+    window.addEventListener("online", () => {
+        console.log("NEXORA: conexão de internet restaurada.");
+        recoverConnection();
+    });
+
+    window.addEventListener("pageshow", () => {
+        if (!document.hidden) {
+            recoverConnection();
+        }
+    });
+
+    window.addEventListener("pagehide", () => {
+        closeSocket();
+    });
+
+    window.addEventListener("beforeunload", () => {
+        closeSocket();
+    });
 }
 
 // ================= TROCAR MOEDA =================
 
 async function selectAsset(symbol) {
     if (!CONFIG.assets.some(a => a.symbol === symbol)) return;
-    if (symbol === currentAsset) return;
+    if (symbol === currentAsset || loadingAsset) return;
+
+    loadingAsset = true;
 
     requestVersion++;
 
-    currentAsset = symbol;
+    const version = requestVersion;
 
+    closeSocket();
+
+    currentAsset = symbol;
     marketData[currentAsset] = {};
 
     updateAssetButtons();
@@ -995,13 +1215,61 @@ async function selectAsset(symbol) {
 
     setStatus("CARREGANDO " + getAsset().name, "#f59e0b");
 
-    if (socket) {
-        socket.onclose = null;
-        socket.close();
-        socket = null;
+    try {
+        const results = await Promise.allSettled(
+            Object.keys(CONFIG.periods).map(period =>
+                loadCandles(period, version, symbol)
+            )
+        );
+
+        if (version !== requestVersion) return;
+
+        const successful = results.filter(
+            r => r.status === "fulfilled"
+        ).length;
+
+        if (successful > 0) {
+            renderAll();
+
+            await loadMetrics();
+
+            if (!document.hidden) {
+                connectSocket();
+            }
+        } else {
+            setStatus("ERRO AO CARREGAR ATIVO", "#ef4444");
+        }
+
+    } finally {
+        loadingAsset = false;
+    }
+}
+
+// ================= INICIALIZAÇÃO =================
+
+async function initializeNexora() {
+    if (initialized) return;
+
+    initialized = true;
+
+    if (!window.Chart) {
+        setStatus("CHART.JS NÃO ENCONTRADO", "#ef4444");
+        initialized = false;
+        return;
     }
 
-    clearTimeout(reconnectTimer);
+    createAssetSelector();
+    setupPeriods();
+    setupVisibilityRecovery();
+
+    clock();
+
+    clearInterval(clockTimer);
+    clockTimer = setInterval(clock, 1000);
+
+    setStatus("CARREGANDO BINANCE FUTURES...", "#f59e0b");
+
+    marketData[currentAsset] = {};
 
     const version = requestVersion;
 
@@ -1017,45 +1285,10 @@ async function selectAsset(symbol) {
         r => r.status === "fulfilled"
     ).length;
 
-    if (successful > 0) {
-        renderAll();
-        connectSocket();
-        await loadMetrics();
-    } else {
-        setStatus("ERRO AO CARREGAR ATIVO", "#ef4444");
-    }
-}
-
-// ================= INICIALIZAÇÃO =================
-
-async function initializeNexora() {
-    if (!window.Chart) {
-        setStatus("CHART.JS NÃO ENCONTRADO", "#ef4444");
-        return;
-    }
-
-    createAssetSelector();
-    setupPeriods();
-
-    clock();
-    setInterval(clock, 1000);
-
-    setStatus("CARREGANDO BINANCE FUTURES...", "#f59e0b");
-
-    marketData[currentAsset] = {};
-
-    const results = await Promise.allSettled(
-        Object.keys(CONFIG.periods).map(period =>
-            loadCandles(period)
-        )
-    );
-
-    const successful = results.filter(
-        r => r.status === "fulfilled"
-    ).length;
-
     if (successful === 0) {
         setStatus("ERRO AO CARREGAR CANDLES", "#ef4444");
+        initialized = false;
+        scheduleReconnect();
         return;
     }
 
@@ -1067,10 +1300,19 @@ async function initializeNexora() {
 
     clearInterval(metricsTimer);
 
-    metricsTimer = setInterval(
-        loadMetrics,
-        CONFIG.refresh
-    );
+    metricsTimer = setInterval(() => {
+        if (!document.hidden) {
+            loadMetrics();
+        }
+    }, CONFIG.refresh);
+
+    clearInterval(syncTimer);
+
+    syncTimer = setInterval(() => {
+        syncCandles();
+    }, 60000);
+
+    console.log("NEXORA AI V3.1 inicializada.");
 }
 
 // ================= EXECUÇÃO =================
