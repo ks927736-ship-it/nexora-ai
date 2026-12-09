@@ -1,145 +1,233 @@
 
-/* =====================================================
-   NEXORA AI — BINANCE FUTURES ENGINE
-   BTC/USDT PERPETUAL
-   REST + WEBSOCKET + OPEN INTEREST + FUNDING + LONG/SHORT
-   ===================================================== */
+/* =========================================================
+   NEXORA AI — FUTURES INTELLIGENCE ENGINE V3
+   BINANCE FUTURES REST + WEBSOCKET
+   MULTI ASSET | REAL CANDLESTICKS | MULTI TIMEFRAME
+   ========================================================= */
 
 "use strict";
 
-// ---------------- CONFIGURAÇÃO ----------------
+// ================= CONFIGURAÇÃO =================
 
 const CONFIG = {
-    symbol: "BTCUSDT",
-    name: "BTC/USDT PERPETUAL",
-    rest: "https://fapi.binance.com",
+    api: "https://fapi.binance.com",
     ws: "wss://fstream.binance.com/stream?streams=",
+    limit: 150,
+    refresh: 30000,
+
+    assets: [
+        { symbol: "BTCUSDT", name: "BTC/USDT" },
+        { symbol: "ETHUSDT", name: "ETH/USDT" },
+        { symbol: "SOLUSDT", name: "SOL/USDT" },
+        { symbol: "XRPUSDT", name: "XRP/USDT" },
+        { symbol: "BNBUSDT", name: "BNB/USDT" }
+    ],
+
     periods: {
         "5M": "5m",
         "15M": "15m",
         "1H": "1h",
         "1D": "1d"
-    },
-    candleLimit: 200,
-    refreshMetrics: 30000
+    }
 };
 
-const $ = id => document.getElementById(id);
+// ================= ESTADO =================
 
-let candles = {};
+let currentAsset = "BTCUSDT";
 let currentPeriod = "5M";
+
+let marketData = {};
+let marketMetrics = {};
 let chart = null;
 let socket = null;
 let reconnectTimer = null;
-let metricTimer = null;
-let metrics = {
-    openInterest: null,
-    funding: null,
-    longShort: null
-};
+let metricsTimer = null;
+let requestVersion = 0;
 
-// ---------------- INTERFACE ----------------
+const $ = id => document.getElementById(id);
 
-function status(message, color = "#38bdf8") {
-    let el = $("connectionStatus");
-
-    if (!el) {
-        el = document.createElement("div");
-        el.id = "connectionStatus";
-        el.style.cssText =
-            "position:fixed;right:15px;top:12px;z-index:9999;" +
-            "padding:7px 12px;border-radius:8px;" +
-            "background:#111827;color:#38bdf8;font-size:12px;";
-        document.body.appendChild(el);
-    }
-
-    el.textContent = message;
-    el.style.color = color;
+function getAsset() {
+    return CONFIG.assets.find(a => a.symbol === currentAsset);
 }
 
-function createMetricsPanel() {
-    if ($("futuresMetrics")) return;
+function getCandles(period = currentPeriod) {
+    return marketData[currentAsset]?.[period] || [];
+}
 
-    const panel = document.createElement("div");
-    panel.id = "futuresMetrics";
+// ================= STATUS =================
 
-    panel.style.cssText = `
-        display:grid;
-        grid-template-columns:repeat(auto-fit,minmax(145px,1fr));
-        gap:12px;
-        margin:15px 0;
-        color:white;
-    `;
+function setStatus(message, color = "#38bdf8") {
+    const el = document.querySelector(".market-status .status");
+    const dot = document.querySelector(".market-status .dot");
 
-    const items = [
-        ["fPrice", "PREÇO BTC"],
-        ["fOI", "OPEN INTEREST"],
-        ["fFunding", "FUNDING RATE"],
-        ["fLongShort", "LONG / SHORT"],
-        ["fTrend", "TENDÊNCIA"],
-        ["fScore", "SCORE TÉCNICO"]
-    ];
+    if (el) el.textContent = message;
 
-    items.forEach(([id, title]) => {
-        const card = document.createElement("div");
-        card.style.cssText = `
-            background:#111827;
-            border:1px solid #263449;
-            border-radius:10px;
-            padding:14px;
-            min-height:65px;
-        `;
+    if (dot) {
+        dot.style.background = color;
+        dot.style.boxShadow = `0 0 10px ${color}`;
+    }
+}
 
-        card.innerHTML = `
-            <div style="font-size:10px;color:#94a3b8;margin-bottom:9px">
-                ${title}
-            </div>
-            <div id="${id}" style="font-size:17px;font-weight:bold">
-                Aguardando...
-            </div>
-        `;
+// ================= FORMATADORES =================
 
-        panel.appendChild(card);
+function money(value) {
+    if (!Number.isFinite(value)) return "--";
+
+    return value.toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    });
+}
+
+function compact(value) {
+    if (!Number.isFinite(value)) return "--";
+
+    return value.toLocaleString("en-US", {
+        notation: "compact",
+        maximumFractionDigits: 3
+    });
+}
+
+function percent(value) {
+    if (!Number.isFinite(value)) return "--";
+    return (value * 100).toFixed(4) + "%";
+}
+
+function clock() {
+    if ($("clock")) {
+        $("clock").textContent =
+            new Date().toLocaleTimeString("pt-BR");
+    }
+}
+
+// ================= SELETOR DE MOEDAS =================
+
+function createAssetSelector() {
+    const container = $("assetSelector");
+    if (!container) return;
+
+    container.innerHTML = "";
+
+    CONFIG.assets.forEach(asset => {
+        const button = document.createElement("button");
+
+        button.textContent = asset.name;
+        button.dataset.symbol = asset.symbol;
+
+        button.addEventListener("click", () => {
+            selectAsset(asset.symbol);
+        });
+
+        container.appendChild(button);
     });
 
-    const canvas = $("marketChart");
+    updateAssetButtons();
+}
 
-    if (canvas) {
-        const container = canvas.parentElement;
-        container.parentElement.insertBefore(panel, container);
-    } else {
-        document.body.prepend(panel);
+function updateAssetButtons() {
+    document.querySelectorAll("#assetSelector button")
+        .forEach(button => {
+            const active = button.dataset.symbol === currentAsset;
+
+            button.classList.toggle("active", active);
+
+            button.style.background = active
+                ? "#2563eb"
+                : "";
+
+            button.style.color = active
+                ? "#ffffff"
+                : "";
+        });
+}
+
+// ================= SELETOR DE PERÍODOS =================
+
+function setupPeriods() {
+    document.querySelectorAll("[data-period]")
+        .forEach(button => {
+            button.addEventListener("click", () => {
+                selectPeriod(button.dataset.period);
+            });
+        });
+}
+
+function updatePeriodButtons() {
+    document.querySelectorAll("[data-period]")
+        .forEach(button => {
+            button.classList.toggle(
+                "active",
+                button.dataset.period === currentPeriod
+            );
+        });
+}
+
+function selectPeriod(period) {
+    if (!CONFIG.periods[period]) return;
+
+    currentPeriod = period;
+
+    updatePeriodButtons();
+
+    renderAll();
+}
+
+// ================= BINANCE REST =================
+
+async function api(path) {
+    const response = await fetch(CONFIG.api + path);
+
+    if (!response.ok) {
+        throw new Error(
+            `Binance HTTP ${response.status}: ${path}`
+        );
     }
+
+    return response.json();
 }
 
-function setMetric(id, value, color) {
-    const el = $(id);
-    if (!el) return;
+// ================= HISTÓRICO DE CANDLES =================
 
-    el.textContent = value;
+async function loadCandles(period, version = requestVersion) {
+    const interval = CONFIG.periods[period];
 
-    if (color) el.style.color = color;
+    const data = await api(
+        `/fapi/v1/klines?symbol=${currentAsset}` +
+        `&interval=${interval}&limit=${CONFIG.limit}`
+    );
+
+    if (version !== requestVersion) return;
+
+    marketData[currentAsset] ??= {};
+
+    marketData[currentAsset][period] = data.map(k => ({
+        time: Number(k[0]),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5]),
+        closeTime: Number(k[6]),
+        closed: Date.now() >= Number(k[6])
+    }));
 }
 
-// ---------------- INDICADORES ----------------
+// ================= INDICADORES =================
 
-function ema(values, period) {
+function calculateEMA(values, period) {
     if (!values.length) return [];
 
     const multiplier = 2 / (period + 1);
-    const result = [];
 
     let previous = values[0];
 
-    values.forEach((value, index) => {
+    return values.map((value, index) => {
         previous = index === 0
             ? value
             : value * multiplier + previous * (1 - multiplier);
 
-        result.push(previous);
+        return previous;
     });
-
-    return result;
 }
 
 function calculateRSI(values, period = 14) {
@@ -157,79 +245,75 @@ function calculateRSI(values, period = 14) {
 
     if (losses === 0) return 100;
 
+    if (gains === 0) return 0;
+
     const rs = gains / losses;
 
-    return 100 - (100 / (1 + rs));
+    return 100 - 100 / (1 + rs);
 }
 
-function bollinger(values, period = 20) {
+function calculateBollinger(values, period = 20) {
     if (values.length < period) return null;
 
     const sample = values.slice(-period);
-    const average = sample.reduce((a, b) => a + b, 0) / period;
+
+    const avg = sample.reduce((a, b) => a + b, 0) / period;
 
     const variance = sample.reduce(
-        (sum, value) => sum + Math.pow(value - average, 2),
+        (sum, value) => sum + Math.pow(value - avg, 2),
         0
     ) / period;
 
     const deviation = Math.sqrt(variance);
 
     return {
-        middle: average,
-        upper: average + deviation * 2,
-        lower: average - deviation * 2
+        middle: avg,
+        upper: avg + deviation * 2,
+        lower: avg - deviation * 2
     };
 }
 
-// ---------------- ANÁLISE TÉCNICA ----------------
+// ================= MOTOR DE ANÁLISE =================
 
 function analyze(data) {
-    if (!data || data.length < 30) {
-        return {
-            direction: "AGUARDANDO",
-            score: 50,
-            rsi: 50,
-            buy: [],
-            sell: []
-        };
-    }
+    if (!data || data.length < 30) return null;
 
     const closes = data.map(c => c.close);
     const volumes = data.map(c => c.volume);
 
-    const fast = ema(closes, 9);
-    const medium = ema(closes, 20);
-    const slow = ema(closes, 50);
+    const ema9 = calculateEMA(closes, 9);
+    const ema20 = calculateEMA(closes, 20);
+    const ema50 = calculateEMA(closes, 50);
+    const ema72 = calculateEMA(closes, 72);
 
     const rsi = calculateRSI(closes);
-    const bb = bollinger(closes);
-    const last = data[data.length - 1];
+    const bb = calculateBollinger(closes);
 
     let score = 50;
 
-    if (fast.at(-1) > medium.at(-1)) score += 12;
+    const last = data.length - 1;
+
+    if (ema9[last] > ema20[last]) score += 12;
     else score -= 12;
 
-    if (medium.at(-1) > slow.at(-1)) score += 12;
+    if (ema20[last] > ema50[last]) score += 12;
     else score -= 12;
 
-    if (last.close > fast.at(-1)) score += 8;
+    if (ema50[last] > ema72[last]) score += 8;
     else score -= 8;
 
-    if (rsi > 50 && rsi < 70) score += 8;
-    else if (rsi < 50 && rsi > 30) score -= 8;
+    if (closes[last] > ema20[last]) score += 8;
+    else score -= 8;
 
-    const averageVolume =
-        volumes.slice(-20).reduce((a, b) => a + b, 0) / 20;
+    if (rsi > 50 && rsi < 70) score += 5;
+    else if (rsi < 50 && rsi > 30) score -= 5;
 
-    if (last.volume > averageVolume) {
-        score += last.close > last.open ? 5 : -5;
-    }
+    const avgVolume = volumes
+        .slice(-20)
+        .reduce((a, b) => a + b, 0) / 20;
 
-    if (bb) {
-        if (last.close > bb.middle) score += 5;
-        else score -= 5;
+    if (data[last].volume > avgVolume) {
+        score += data[last].close > data[last].open ? 5 : -5;
     }
 
     score = Math.max(0, Math.min(100, score));
@@ -239,193 +323,123 @@ function analyze(data) {
     if (score >= 60) direction = "ALTA";
     if (score <= 40) direction = "BAIXA";
 
-    // Sinais técnicos retrospectivos:
-    // Não representam garantia de entrada futura.
+    // Cruzamentos das médias para marcações históricas.
 
     const buy = [];
     const sell = [];
 
-    for (let i = 2; i < data.length; i++) {
-        const bullish =
-            fast[i] > medium[i] &&
-            fast[i - 1] <= medium[i - 1];
+    for (let i = 1; i < data.length; i++) {
+        buy.push(
+            ema9[i] > ema20[i] &&
+            ema9[i - 1] <= ema20[i - 1]
+        );
 
-        const bearish =
-            fast[i] < medium[i] &&
-            fast[i - 1] >= medium[i - 1];
-
-        buy.push(bullish ? closes[i] : null);
-        sell.push(bearish ? closes[i] : null);
+        sell.push(
+            ema9[i] < ema20[i] &&
+            ema9[i - 1] >= ema20[i - 1]
+        );
     }
 
     return {
-        direction,
-        score,
+        ema9,
+        ema20,
+        ema50,
+        ema72,
         rsi,
-        fast,
-        medium,
-        slow,
+        bb,
+        score,
+        direction,
         buy,
-        sell,
-        bb
+        sell
     };
 }
 
-// ---------------- CARREGAR CANDLES FUTURES ----------------
+// ================= DESENHO REAL DOS CANDLES =================
 
-async function loadCandles(period) {
-    const interval = CONFIG.periods[period];
+// Plugin próprio: desenha OHLC diretamente no canvas Chart.js.
+// Não depende de plugin financeiro externo.
 
-    const url =
-        `${CONFIG.rest}/fapi/v1/klines` +
-        `?symbol=${CONFIG.symbol}` +
-        `&interval=${interval}` +
-        `&limit=${CONFIG.candleLimit}`;
+const nexoraCandlePlugin = {
+    id: "nexoraCandles",
 
-    const response = await fetch(url);
+    beforeDatasetsDraw(chartInstance) {
+        const data = chartInstance.$nexoraCandles;
 
-    if (!response.ok) {
-        throw new Error(`Binance Futures HTTP ${response.status}`);
+        if (!data?.length) return;
+
+        const ctx = chartInstance.ctx;
+        const x = chartInstance.scales.x;
+        const y = chartInstance.scales.y;
+
+        if (!x || !y) return;
+
+        const area = chartInstance.chartArea;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top
+        );
+        ctx.clip();
+
+        const step = data.length > 1
+            ? Math.abs(x.getPixelForValue(1) - x.getPixelForValue(0))
+            : 10;
+
+        const width = Math.max(2, Math.min(14, step * 0.62));
+
+        data.forEach((candle, index) => {
+            const px = x.getPixelForValue(index);
+
+            const high = y.getPixelForValue(candle.high);
+            const low = y.getPixelForValue(candle.low);
+            const open = y.getPixelForValue(candle.open);
+            const close = y.getPixelForValue(candle.close);
+
+            const bullish = candle.close >= candle.open;
+            const color = bullish ? "#22c55e" : "#ef4444";
+
+            // Pavio
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.4;
+
+            ctx.beginPath();
+            ctx.moveTo(px, high);
+            ctx.lineTo(px, low);
+            ctx.stroke();
+
+            // Corpo
+            ctx.fillStyle = color;
+
+            const top = Math.min(open, close);
+            const height = Math.max(1.5, Math.abs(close - open));
+
+            ctx.fillRect(
+                px - width / 2,
+                top,
+                width,
+                height
+            );
+        });
+
+        ctx.restore();
     }
+};
 
-    const raw = await response.json();
-
-    candles[period] = raw.map(k => ({
-        time: Number(k[0]),
-        open: Number(k[1]),
-        high: Number(k[2]),
-        low: Number(k[3]),
-        close: Number(k[4]),
-        volume: Number(k[5]),
-        closed: Date.now() >= Number(k[6])
-    }));
-
-    updateTrend(period);
-
-    if (period === currentPeriod) {
-        renderChart();
-    }
-}
-
-// ---------------- OPEN INTEREST ----------------
-
-async function loadOpenInterest() {
-    const response = await fetch(
-        `${CONFIG.rest}/fapi/v1/openInterest?symbol=${CONFIG.symbol}`
-    );
-
-    if (!response.ok) throw new Error("Open Interest indisponível");
-
-    const data = await response.json();
-
-    metrics.openInterest = Number(data.openInterest);
-
-    setMetric(
-        "fOI",
-        metrics.openInterest.toLocaleString("en-US", {
-            maximumFractionDigits: 3
-        })
-    );
-}
-
-// ---------------- FUNDING RATE ----------------
-
-async function loadFunding() {
-    const response = await fetch(
-        `${CONFIG.rest}/fapi/v1/fundingRate?symbol=${CONFIG.symbol}&limit=1`
-    );
-
-    if (!response.ok) throw new Error("Funding indisponível");
-
-    const data = await response.json();
-
-    if (!data.length) return;
-
-    metrics.funding = Number(data[0].fundingRate);
-
-    setMetric(
-        "fFunding",
-        (metrics.funding * 100).toFixed(4) + "%",
-        metrics.funding > 0 ? "#f59e0b" : "#38bdf8"
-    );
-}
-
-// ---------------- LONG / SHORT RATIO ----------------
-
-async function loadLongShort() {
-    const response = await fetch(
-        `${CONFIG.rest}/futures/data/globalLongShortAccountRatio` +
-        `?symbol=${CONFIG.symbol}&period=5m&limit=1`
-    );
-
-    if (!response.ok) throw new Error("Long/Short indisponível");
-
-    const data = await response.json();
-
-    if (!data.length) return;
-
-    metrics.longShort = {
-        long: Number(data[0].longAccount),
-        short: Number(data[0].shortAccount),
-        ratio: Number(data[0].longShortRatio)
-    };
-
-    setMetric(
-        "fLongShort",
-        `${(metrics.longShort.long * 100).toFixed(1)}% / ` +
-        `${(metrics.longShort.short * 100).toFixed(1)}%`
-    );
-}
-
-// ---------------- ATUALIZAR MÉTRICAS ----------------
-
-async function loadMetrics() {
-    const jobs = [
-        loadOpenInterest(),
-        loadFunding(),
-        loadLongShort()
-    ];
-
-    const results = await Promise.allSettled(jobs);
-
-    results.forEach((result, index) => {
-        if (result.status === "rejected") {
-            console.warn("Métrica Futures indisponível:", result.reason);
-        }
-    });
-
-    updateScoreDisplay();
-}
-
-function updateScoreDisplay() {
-    const data = candles[currentPeriod];
-    if (!data?.length) return;
-
-    const result = analyze(data);
-
-    setMetric("fTrend", result.direction,
-        result.direction === "ALTA" ? "#22c55e" :
-        result.direction === "BAIXA" ? "#ef4444" : "#f59e0b"
-    );
-
-    setMetric("fScore", `${result.score}/100`);
-}
-
-// ---------------- GRÁFICO ----------------
+// ================= PREPARAÇÃO DO GRÁFICO =================
 
 function renderChart() {
     const canvas = $("marketChart");
+    const data = getCandles();
 
-    if (!canvas || !window.Chart) {
-        console.warn("Canvas ou Chart.js não encontrado.");
-        return;
-    }
-
-    const data = candles[currentPeriod];
-
-    if (!data || !data.length) return;
+    if (!canvas || !window.Chart || data.length < 2) return;
 
     const result = analyze(data);
+
+    if (!result) return;
 
     const labels = data.map(c =>
         new Date(c.time).toLocaleString("pt-BR", {
@@ -436,111 +450,157 @@ function renderChart() {
         })
     );
 
-    const close = data.map(c => c.close);
+    const closes = data.map(c => c.close);
+
+    // Projeção matemática curta baseada na inclinação da EMA20.
+    const slope = (
+        result.ema20.at(-1) - result.ema20.at(-6)
+    ) / 5;
+
+    const projection = [
+        ...Array(data.length - 1).fill(null),
+        closes.at(-1),
+        closes.at(-1) + slope,
+        closes.at(-1) + slope * 2,
+        closes.at(-1) + slope * 3
+    ];
+
+    labels.push("+1", "+2", "+3");
 
     const buyPoints = data.map((c, i) =>
-        i >= 2 && result.buy[i - 2] !== null
-            ? c.close
-            : null
+        i > 0 && result.buy[i - 1] ? c.low * 0.998 : null
     );
 
     const sellPoints = data.map((c, i) =>
-        i >= 2 && result.sell[i - 2] !== null
-            ? c.close
-            : null
+        i > 0 && result.sell[i - 1] ? c.high * 1.002 : null
     );
 
-    const fast = result.fast || [];
-    const medium = result.medium || [];
-    const slow = result.slow || [];
+    const maxPrice = Math.max(...data.map(c => c.high));
+    const minPrice = Math.min(...data.map(c => c.low));
 
-    const datasets = [
-        {
-            label: "BTC/USDT",
-            data: close,
-            borderColor: "#38bdf8",
-            borderWidth: 2,
-            pointRadius: 0,
-            tension: 0.15
-        },
-        {
-            label: "EMA 9",
-            data: fast,
-            borderColor: "#facc15",
-            borderWidth: 1,
-            pointRadius: 0
-        },
-        {
-            label: "EMA 20",
-            data: medium,
-            borderColor: "#a78bfa",
-            borderWidth: 1,
-            pointRadius: 0
-        },
-        {
-            label: "EMA 50",
-            data: slow,
-            borderColor: "#fb923c",
-            borderWidth: 1,
-            pointRadius: 0
-        },
-        {
-            label: "ALTA",
-            data: buyPoints,
-            showLine: false,
-            pointStyle: "triangle",
-            pointRotation: 0,
-            pointRadius: 8,
-            backgroundColor: "#22c55e",
-            borderColor: "#22c55e"
-        },
-        {
-            label: "BAIXA",
-            data: sellPoints,
-            showLine: false,
-            pointStyle: "triangle",
-            pointRotation: 180,
-            pointRadius: 8,
-            backgroundColor: "#ef4444",
-            borderColor: "#ef4444"
-        }
-    ];
+    const padding = (maxPrice - minPrice) * 0.08 || maxPrice * 0.01;
 
     if (chart) chart.destroy();
 
+    if (!Chart.registry.plugins.get("nexoraCandles")) {
+        Chart.register(nexoraCandlePlugin);
+    }
+
     chart = new Chart(canvas, {
         type: "line",
-        data: { labels, datasets },
+
+        data: {
+            labels,
+
+            datasets: [
+                {
+                    label: "Preço",
+                    data: closes,
+                    borderColor: "transparent",
+                    pointRadius: 0,
+                    showLine: false
+                },
+                {
+                    label: "EMA 9",
+                    data: [...result.ema9, null, null, null],
+                    borderColor: "#facc15",
+                    borderWidth: 1,
+                    pointRadius: 0,
+                    tension: 0
+                },
+                {
+                    label: "EMA 20",
+                    data: [...result.ema20, null, null, null],
+                    borderColor: "#a78bfa",
+                    borderWidth: 1.5,
+                    pointRadius: 0,
+                    tension: 0
+                },
+                {
+                    label: "EMA 50",
+                    data: [...result.ema50, null, null, null],
+                    borderColor: "#fb923c",
+                    borderWidth: 1,
+                    pointRadius: 0
+                },
+                {
+                    label: "EMA 72",
+                    data: [...result.ema72, null, null, null],
+                    borderColor: "#64748b",
+                    borderWidth: 1,
+                    pointRadius: 0
+                },
+                {
+                    label: "ALTA",
+                    data: [...buyPoints, null, null, null],
+                    showLine: false,
+                    pointStyle: "triangle",
+                    pointRadius: 7,
+                    backgroundColor: "#22c55e"
+                },
+                {
+                    label: "BAIXA",
+                    data: [...sellPoints, null, null, null],
+                    showLine: false,
+                    pointStyle: "triangle",
+                    pointRotation: 180,
+                    pointRadius: 7,
+                    backgroundColor: "#ef4444"
+                },
+                {
+                    label: "Projeção matemática",
+                    data: projection,
+                    borderColor: "#22d3ee",
+                    borderDash: [5, 5],
+                    borderWidth: 2,
+                    pointRadius: 2,
+                    spanGaps: false,
+                    tension: 0
+                }
+            ]
+        },
+
         options: {
             responsive: true,
             maintainAspectRatio: false,
             animation: false,
-            interaction: {
-                intersect: false,
-                mode: "index"
-            },
+
             plugins: {
                 legend: {
-                    labels: { color: "#cbd5e1" }
+                    labels: {
+                        color: "#cbd5e1",
+                        usePointStyle: true
+                    }
                 },
+
                 tooltip: {
-                    enabled: true
+                    callbacks: {
+                        label(context) {
+                            return context.dataset.label + ": " +
+                                money(context.parsed.y);
+                        }
+                    }
                 }
             },
+
             scales: {
                 x: {
                     ticks: {
                         color: "#94a3b8",
-                        maxTicksLimit: 8
+                        maxTicksLimit: 9
                     },
                     grid: {
-                        color: "rgba(148,163,184,.08)"
+                        color: "rgba(148,163,184,.07)"
                     }
                 },
+
                 y: {
                     position: "right",
+                    min: minPrice - padding,
+                    max: maxPrice + padding,
                     ticks: {
-                        color: "#94a3b8"
+                        color: "#94a3b8",
+                        callback: value => money(value)
                     },
                     grid: {
                         color: "rgba(148,163,184,.08)"
@@ -550,100 +610,303 @@ function renderChart() {
         }
     });
 
-    setMetric(
-        "fPrice",
-        close.at(-1).toLocaleString("en-US", {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2
-        })
-    );
-
-    updateScoreDisplay();
+    chart.$nexoraCandles = data;
+    chart.update("none");
 }
 
-// ---------------- CARDS DE TENDÊNCIA ----------------
+// ================= INDICADORES NA INTERFACE =================
 
-function updateTrend(period) {
-    const data = candles[period];
-    if (!data?.length) return;
-
+function updateIndicators() {
+    const data = getCandles();
     const result = analyze(data);
 
-    const card = $(`trend-${period}`);
-    const label = $(`label-${period}`);
+    if (!result) return;
 
-    if (label) {
-        label.textContent =
-            `${result.direction} · Score ${result.score}/100`;
-    }
+    const last = data.length - 1;
 
-    if (card) {
-        card.dataset.trend = result.direction;
-        card.style.borderColor =
-            result.direction === "ALTA" ? "#22c55e" :
-            result.direction === "BAIXA" ? "#ef4444" :
-            "#f59e0b";
-    }
+    setText("rsiValue", result.rsi.toFixed(2));
+    setText("ma9", money(result.ema9[last]));
+    setText("ma20", money(result.ema20[last]));
+    setText("ma50", money(result.ema50[last]));
+    setText("ma72", money(result.ema72[last]));
+
+    setText(
+        "bollingerValue",
+        result.bb
+            ? `${money(result.bb.lower)} / ${money(result.bb.upper)}`
+            : "--"
+    );
 }
 
-// ---------------- SELEÇÃO DE PERÍODO ----------------
+// ================= TENDÊNCIA MULTI TIMEFRAME =================
 
-function selectPeriod(period) {
-    if (!CONFIG.periods[period]) return;
+function updateTrends() {
+    Object.keys(CONFIG.periods).forEach(period => {
+        const data = getCandles(period);
+        const result = analyze(data);
 
-    currentPeriod = period;
+        if (!result) return;
 
-    renderChart();
+        const arrow =
+            result.direction === "ALTA" ? "↑" :
+            result.direction === "BAIXA" ? "↓" : "↔";
 
-    document.querySelectorAll("[data-period]").forEach(button => {
-        button.classList.toggle(
-            "active",
-            button.dataset.period === period
-        );
+        const el = $(`trend-${period}`);
+        const label = $(`label-${period}`);
+
+        if (el) {
+            el.textContent = arrow;
+            el.style.color =
+                result.direction === "ALTA" ? "#22c55e" :
+                result.direction === "BAIXA" ? "#ef4444" :
+                "#f59e0b";
+        }
+
+        if (label) {
+            label.textContent =
+                `${result.direction} · Score ${result.score}/100`;
+        }
     });
 }
 
-function setupPeriodButtons() {
-    Object.keys(CONFIG.periods).forEach(period => {
-        const elements = [
-            $(`trend-${period}`),
-            $(`label-${period}`)
+// ================= HISTÓRICO =================
+
+function updateHistory() {
+    const body = $("historyBody");
+    if (!body) return;
+
+    const data = getCandles();
+
+    if (!data.length) return;
+
+    body.innerHTML = "";
+
+    data.slice(-20).reverse().forEach(c => {
+        const row = document.createElement("tr");
+
+        const values = [
+            new Date(c.time).toLocaleString("pt-BR"),
+            money(c.open),
+            money(c.high),
+            money(c.low),
+            money(c.close),
+            compact(c.volume),
+            c.close >= c.open ? "ALTA" : "BAIXA"
         ];
 
-        elements.forEach(el => {
-            if (!el) return;
+        values.forEach((value, index) => {
+            const cell = document.createElement("td");
+            cell.textContent = value;
 
-            el.style.cursor = "pointer";
+            if (index === 6) {
+                cell.style.color =
+                    c.close >= c.open ? "#22c55e" : "#ef4444";
+            }
 
-            el.addEventListener("click", () => {
-                selectPeriod(period);
-            });
+            row.appendChild(cell);
         });
-    });
 
-    document.querySelectorAll("[data-period]").forEach(button => {
-        button.addEventListener("click", () => {
-            selectPeriod(button.dataset.period);
-        });
+        body.appendChild(row);
     });
 }
 
-// ---------------- WEBSOCKET FUTURES ----------------
+// ================= ANÁLISE INTELIGENTE =================
 
-function connectWebSocket() {
+function updateAnalysis() {
+    const el = $("analysisContent");
+    if (!el) return;
+
+    const data = getCandles();
+    const result = analyze(data);
+
+    if (!result) return;
+
+    const last = data.at(-1);
+    const metrics = marketMetrics[currentAsset] || {};
+
+    let volumeText = "Volume ainda não disponível.";
+
+    if (data.length >= 20) {
+        const avg = data.slice(-20)
+            .reduce((sum, c) => sum + c.volume, 0) / 20;
+
+        volumeText = last.volume > avg
+            ? "Volume acima da média recente."
+            : "Volume abaixo da média recente.";
+    }
+
+    const directionColor =
+        result.direction === "ALTA" ? "#22c55e" :
+        result.direction === "BAIXA" ? "#ef4444" :
+        "#f59e0b";
+
+    el.innerHTML = `
+        <div style="margin:15px 0">
+            <h3 style="color:${directionColor}">
+                ${result.direction}
+            </h3>
+
+            <h2>Score técnico: ${result.score}/100</h2>
+
+            <p>Ativo: ${getAsset().name}</p>
+            <p>Período: ${currentPeriod}</p>
+            <p>RSI: ${result.rsi.toFixed(2)}</p>
+            <p>${volumeText}</p>
+            <p>Funding: ${percent(metrics.funding)}</p>
+            <p>Open Interest: ${compact(metrics.oi)}</p>
+        </div>
+
+        <p>
+            O score representa a combinação de condições
+            técnicas observadas no histórico recente.
+            Não é uma probabilidade estatística validada
+            de alta ou baixa.
+        </p>
+    `;
+}
+
+// ================= AUXILIAR INTERFACE =================
+
+function setText(id, value) {
+    const el = $(id);
+    if (el) el.textContent = value;
+}
+
+function renderAll() {
+    const asset = getAsset();
+
+    setText("assetName", asset.name);
+
+    const badge = document.querySelector(".chart-badge");
+    if (badge) badge.textContent = `${currentAsset} PERPETUAL`;
+
+    renderChart();
+    updateIndicators();
+    updateTrends();
+    updateHistory();
+    updateAnalysis();
+
+    updatePeriodButtons();
+}
+
+// ================= DADOS FUTURES =================
+
+async function loadMetrics() {
+    const symbol = currentAsset;
+    const version = requestVersion;
+
+    const jobs = await Promise.allSettled([
+        api(`/fapi/v1/ticker/24hr?symbol=${symbol}`),
+        api(`/fapi/v1/openInterest?symbol=${symbol}`),
+        api(`/fapi/v1/premiumIndex?symbol=${symbol}`),
+        api(`/futures/data/globalLongShortAccountRatio?symbol=${symbol}&period=5m&limit=1`)
+    ]);
+
+    if (version !== requestVersion) return;
+
+    const ticker = jobs[0].status === "fulfilled"
+        ? jobs[0].value : null;
+
+    const oi = jobs[1].status === "fulfilled"
+        ? jobs[1].value : null;
+
+    const funding = jobs[2].status === "fulfilled"
+        ? jobs[2].value : null;
+
+    const ratio = jobs[3].status === "fulfilled"
+        ? jobs[3].value : null;
+
+    const previous = marketMetrics[symbol] || {};
+
+    marketMetrics[symbol] = {
+        ...previous,
+
+        price: ticker ? Number(ticker.lastPrice) : previous.price,
+        change: ticker ? Number(ticker.priceChangePercent) : previous.change,
+        volume: ticker ? Number(ticker.quoteVolume) : previous.volume,
+
+        oi: oi ? Number(oi.openInterest) : previous.oi,
+
+        funding: funding
+            ? Number(funding.lastFundingRate)
+            : previous.funding,
+
+        longShort: ratio?.length
+            ? Number(ratio[0].longShortRatio)
+            : previous.longShort,
+
+        longAccount: ratio?.length
+            ? Number(ratio[0].longAccount)
+            : previous.longAccount,
+
+        shortAccount: ratio?.length
+            ? Number(ratio[0].shortAccount)
+            : previous.shortAccount
+    };
+
+    renderMetrics();
+}
+
+// ================= MOSTRAR DADOS FUTURES =================
+
+function renderMetrics() {
+    const m = marketMetrics[currentAsset] || {};
+
+    setText("currentPrice", money(m.price));
+    setText("volume24h", compact(m.volume));
+    setText("openInterest", compact(m.oi));
+    setText("fundingRate", percent(m.funding));
+
+    setText("interestDetail", compact(m.oi));
+    setText("fundingDetail", percent(m.funding));
+
+    setText(
+        "longShortRatio",
+        Number.isFinite(m.longShort)
+            ? m.longShort.toFixed(3)
+            : "--"
+    );
+
+    setText("contractVolume", compact(m.volume));
+
+    setText(
+        "futuresUpdate",
+        new Date().toLocaleTimeString("pt-BR")
+    );
+
+    const change = $("priceChange");
+
+    if (change && Number.isFinite(m.change)) {
+        change.textContent = `${m.change >= 0 ? "+" : ""}${m.change.toFixed(2)}% em 24h`;
+
+        change.style.color =
+            m.change >= 0 ? "#22c55e" : "#ef4444";
+    }
+
+    updateAnalysis();
+}
+
+// ================= WEBSOCKET =================
+
+function connectSocket() {
+    clearTimeout(reconnectTimer);
+
     if (socket) {
         socket.onclose = null;
         socket.close();
     }
 
     const streams = Object.values(CONFIG.periods)
-        .map(interval => `${CONFIG.symbol.toLowerCase()}@kline_${interval}`);
+        .map(interval =>
+            `${currentAsset.toLowerCase()}@kline_${interval}`
+        );
 
-    socket = new WebSocket(CONFIG.ws + streams.join("/"));
+    socket = new WebSocket(
+        CONFIG.ws + streams.join("/")
+    );
 
     socket.onopen = () => {
-        status("BINANCE FUTURES CONECTADA", "#22c55e");
-        clearTimeout(reconnectTimer);
+        setStatus("BINANCE FUTURES CONECTADA", "#22c55e");
     };
 
     socket.onmessage = event => {
@@ -657,7 +920,7 @@ function connectWebSocket() {
                 p => CONFIG.periods[p] === k.i
             );
 
-            if (!period || !candles[period]) return;
+            if (!period) return;
 
             const candle = {
                 time: Number(k.t),
@@ -666,94 +929,151 @@ function connectWebSocket() {
                 low: Number(k.l),
                 close: Number(k.c),
                 volume: Number(k.v),
+                closeTime: Number(k.T),
                 closed: Boolean(k.x)
             };
 
-            const list = candles[period];
-            const last = list.length - 1;
+            marketData[currentAsset] ??= {};
 
-            if (list[last].time === candle.time) {
-                list[last] = candle;
+            const list = marketData[currentAsset][period];
+
+            if (!list) return;
+
+            const lastIndex = list.length - 1;
+
+            if (list[lastIndex].time === candle.time) {
+                list[lastIndex] = candle;
             } else {
                 list.push(candle);
-                if (list.length > CONFIG.candleLimit) list.shift();
+
+                if (list.length > CONFIG.limit) {
+                    list.shift();
+                }
             }
 
-            updateTrend(period);
-
             if (period === currentPeriod) {
-                renderChart();
+                renderAll();
+            } else {
+                updateTrends();
             }
 
         } catch (error) {
-            console.error("Erro no WebSocket:", error);
+            console.error("Erro processando candle:", error);
         }
     };
 
     socket.onerror = error => {
-        console.error("WebSocket Futures:", error);
+        console.error("WebSocket:", error);
     };
 
     socket.onclose = () => {
-        status("Reconectando Futures...", "#f59e0b");
+        if (!document.hidden) {
+            setStatus("RECONECTANDO FUTURES...", "#f59e0b");
+        }
 
-        clearTimeout(reconnectTimer);
-
-        reconnectTimer = setTimeout(
-            connectWebSocket,
-            5000
-        );
+        reconnectTimer = setTimeout(() => {
+            connectSocket();
+        }, 5000);
     };
 }
 
-// ---------------- RELÓGIO ----------------
+// ================= TROCAR MOEDA =================
 
-function updateClock() {
-    const clock = $("clock");
+async function selectAsset(symbol) {
+    if (!CONFIG.assets.some(a => a.symbol === symbol)) return;
+    if (symbol === currentAsset) return;
 
-    if (clock) {
-        clock.textContent = new Date().toLocaleString("pt-BR");
+    requestVersion++;
+
+    currentAsset = symbol;
+
+    marketData[currentAsset] = {};
+
+    updateAssetButtons();
+
+    setText("assetName", getAsset().name);
+
+    setStatus("CARREGANDO " + getAsset().name, "#f59e0b");
+
+    if (socket) {
+        socket.onclose = null;
+        socket.close();
+        socket = null;
+    }
+
+    clearTimeout(reconnectTimer);
+
+    const version = requestVersion;
+
+    const results = await Promise.allSettled(
+        Object.keys(CONFIG.periods).map(period =>
+            loadCandles(period, version)
+        )
+    );
+
+    if (version !== requestVersion) return;
+
+    const successful = results.filter(
+        r => r.status === "fulfilled"
+    ).length;
+
+    if (successful > 0) {
+        renderAll();
+        connectSocket();
+        await loadMetrics();
+    } else {
+        setStatus("ERRO AO CARREGAR ATIVO", "#ef4444");
     }
 }
 
-// ---------------- INICIALIZAÇÃO ----------------
+// ================= INICIALIZAÇÃO =================
 
 async function initializeNexora() {
-    createMetricsPanel();
+    if (!window.Chart) {
+        setStatus("CHART.JS NÃO ENCONTRADO", "#ef4444");
+        return;
+    }
 
-    setupPeriodButtons();
+    createAssetSelector();
+    setupPeriods();
 
-    updateClock();
-    setInterval(updateClock, 1000);
+    clock();
+    setInterval(clock, 1000);
 
-    status("CARREGANDO BINANCE FUTURES...");
+    setStatus("CARREGANDO BINANCE FUTURES...", "#f59e0b");
+
+    marketData[currentAsset] = {};
 
     const results = await Promise.allSettled(
-        Object.keys(CONFIG.periods).map(loadCandles)
+        Object.keys(CONFIG.periods).map(period =>
+            loadCandles(period)
+        )
     );
 
-    const loaded = results.filter(
-        result => result.status === "fulfilled"
+    const successful = results.filter(
+        r => r.status === "fulfilled"
     ).length;
 
-    if (loaded === 0) {
-        status("ERRO AO CARREGAR CANDLES", "#ef4444");
-    } else {
-        selectPeriod(currentPeriod);
-        status("DADOS FUTURES CARREGADOS", "#22c55e");
+    if (successful === 0) {
+        setStatus("ERRO AO CARREGAR CANDLES", "#ef4444");
+        return;
     }
+
+    renderAll();
+
+    connectSocket();
 
     await loadMetrics();
 
-    metricTimer = setInterval(
-        loadMetrics,
-        CONFIG.refreshMetrics
-    );
+    clearInterval(metricsTimer);
 
-    connectWebSocket();
+    metricsTimer = setInterval(
+        loadMetrics,
+        CONFIG.refresh
+    );
 }
 
-// ---------------- EXECUTAR ----------------
+// ================= EXECUÇÃO =================
 
 if (document.readyState === "loading") {
     document.addEventListener(
