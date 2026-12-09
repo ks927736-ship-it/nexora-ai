@@ -4,100 +4,295 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NEXORA AI</title>
+<title>NEXORA AI | Futures Intelligence</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
 <body>
-<div class="sidebar">
-    <h2>NEXORA<span> AI</span></h2>
-    <p class="subtitle">MARKET INTELLIGENCE</p>
+
+<aside class="sidebar">
+    <div class="brand">
+        <h2>NEXORA<span> AI</span></h2>
+        <small>FUTURES INTELLIGENCE</small>
+    </div>
+
+    <div class="market-status">
+        <span class="dot"></span>
+        <span class="status">CONECTANDO BINANCE FUTURES</span>
+    </div>
 
     <nav>
-        <a class="active">◈ Visão geral</a>
-        <a>◉ Mercado</a>
-        <a>▤ Indicadores</a>
-        <a>◷ Histórico</a>
-        <a>⚙ Configurações</a>
+        <a class="active" href="#overview">◈ Visão geral</a>
+        <a href="#market">◉ Mercado</a>
+        <a href="#indicators">▤ Indicadores</a>
+        <a href="#futures">◈ Futures data</a>
+        <a href="#analysis">◎ Inteligência AI</a>
+        <a href="#history">◷ Histórico</a>
     </nav>
 
-    <div class="status">
-        <span class="dot"></span> SISTEMA ONLINE
+    <div class="sidebar-footer">
+        <span>INDEPENDENT MARKET</span>
+        <strong>INTELLIGENCE SYSTEM</strong>
+        <small>VERSION 2.0 · FUTURES</small>
     </div>
-</div>
+</aside>
 
 <main>
-    <header>
-        <div>
-            <h1>Painel de inteligência</h1>
-            <p>Análise estatística do mercado de criptomoedas</p>
-        </div>
-        <div class="clock" id="clock">--:--:--</div>
-    </header>
 
-    <section class="cards">
-        <div class="card">
-            <small>ATIVO MONITORADO</small>
-            <h2>BTC / USDT</h2>
-            <p>Bitcoin</p>
-        </div>
-
-        <div class="card">
-            <small>TIMEFRAME</small>
-            <h2>5M · 15M</h2>
-            <p>1H · 1D</p>
-        </div>
-
-        <div class="card">
-            <small>MOTOR DE ANÁLISE</small>
-            <h2>ESTATÍSTICO</h2>
-            <p>Aguardando conexão</p>
-        </div>
-    </section>
-
-    <section class="panel">
-        <div class="panel-title">
-            <h2>Gráfico de mercado</h2>
-            <span>BTC / USDT</span>
-        </div>
-        <canvas id="marketChart"></canvas>
-    </section>
-
-    <section class="bottom">
-        <div class="panel">
-            <h2>Indicadores técnicos</h2>
-            <div class="indicator">RSI <strong>Aguardando dados</strong></div>
-            <div class="indicator">Médias móveis <strong>Aguardando dados</strong></div>
-            <div class="indicator">Bandas de Bollinger <strong>Aguardando dados</strong></div>
-        </div>
-
-        <div class="panel">
-            <h2>Análise NEXORA AI</h2>
-            <p>O sistema está aguardando conexão com o motor estatístico.</p>
-            <div class="notice">Análises educacionais — sem ordens de negociação.</div>
-        </div>
-    </section>
-
-<section class="panel">
-    <h2>Direção do mercado — Análise estatística</h2>
-    <div class="cards" id="trendCards">
-        <div class="card"><small>5 MINUTOS</small><h2 id="trend-5M">↔</h2><p id="label-5M">Carregando...</p></div>
-        <div class="card"><small>15 MINUTOS</small><h2 id="trend-15M">↔</h2><p id="label-15M">Carregando...</p></div>
-        <div class="card"><small>1 HORA</small><h2 id="trend-1H">↔</h2><p id="label-1H">Carregando...</p></div>
-        <div class="card"><small>1 DIA</small><h2 id="trend-1D">↔</h2><p id="label-1D">Carregando...</p></div>
+<header id="overview">
+    <div>
+        <div class="eyebrow">MARKET ANALYTICS / BINANCE</div>
+        <h1>Futures Intelligence</h1>
+        <p>Análise estatística de contratos perpétuos</p>
     </div>
-    <p>Classificações estatísticas, não garantias de direção futura.</p>
+
+    <div class="header-right">
+        <span class="live-label">● LIVE MARKET</span>
+        <div id="clock">--:--:--</div>
+    </div>
+</header>
+
+<section class="asset-bar">
+    <div>
+        <small>ATIVO SELECIONADO</small>
+        <h2 id="assetName">BTC/USDT</h2>
+        <span class="contract-label">USDT PERPETUAL</span>
+    </div>
+
+    <div class="asset-controls" id="assetSelector"></div>
 </section>
 
-<footer class="panel" style="text-align:center;margin-top:25px">
-    <h2 style="color:#00d6c9">NEXORA AI</h2>
-    <p>Desenvolvida e idealizada por Kenny Souza</p>
-    <small>INDEPENDENT MARKET INTELLIGENCE</small>
+<section class="market-cards">
+
+    <div class="metric-card">
+        <small>PREÇO ATUAL</small>
+        <h2 id="currentPrice">--</h2>
+        <span id="priceChange">Aguardando dados</span>
+    </div>
+
+    <div class="metric-card">
+        <small>VOLUME 24H</small>
+        <h2 id="volume24h">--</h2>
+        <span>Volume negociado</span>
+    </div>
+
+    <div class="metric-card">
+        <small>OPEN INTEREST</small>
+        <h2 id="openInterest">--</h2>
+        <span>Contratos em aberto</span>
+    </div>
+
+    <div class="metric-card">
+        <small>FUNDING RATE</small>
+        <h2 id="fundingRate">--</h2>
+        <span>Taxa de financiamento</span>
+    </div>
+
+</section>
+
+<section class="panel chart-panel" id="market">
+
+    <div class="section-heading">
+        <div>
+            <div class="eyebrow">REALTIME PRICE ACTION</div>
+            <h2>Gráfico de mercado</h2>
+        </div>
+
+        <div class="chart-badge">BTCUSDT PERPETUAL</div>
+    </div>
+
+    <div class="chart-toolbar">
+        <div class="period-selector" id="periodSelector">
+            <button class="period-btn active" data-period="5M">5M</button>
+            <button class="period-btn" data-period="15M">15M</button>
+            <button class="period-btn" data-period="1H">1H</button>
+            <button class="period-btn" data-period="1D">1D</button>
+        </div>
+
+        <span class="chart-source">BINANCE FUTURES</span>
+    </div>
+
+    <div class="chart-container">
+        <canvas id="marketChart"></canvas>
+    </div>
+
+    <div class="chart-legend">
+        <span><i class="green-dot"></i> Alta</span>
+        <span><i class="red-dot"></i> Baixa</span>
+        <span><i class="yellow-dot"></i> MM20</span>
+        <span><i class="cyan-dot"></i> Projeção matemática</span>
+    </div>
+
+</section>
+
+<section class="trend-section">
+
+    <div class="section-heading">
+        <div>
+            <div class="eyebrow">MULTI TIMEFRAME ANALYSIS</div>
+            <h2>Direção do mercado</h2>
+        </div>
+    </div>
+
+    <div class="trend-grid" id="trendCards">
+
+        <div class="trend-card">
+            <small>5 MINUTOS</small>
+            <h2 id="trend-5M">↔</h2>
+            <p id="label-5M">Aguardando</p>
+        </div>
+
+        <div class="trend-card">
+            <small>15 MINUTOS</small>
+            <h2 id="trend-15M">↔</h2>
+            <p id="label-15M">Aguardando</p>
+        </div>
+
+        <div class="trend-card">
+            <small>1 HORA</small>
+            <h2 id="trend-1H">↔</h2>
+            <p id="label-1H">Aguardando</p>
+        </div>
+
+        <div class="trend-card">
+            <small>1 DIA</small>
+            <h2 id="trend-1D">↔</h2>
+            <p id="label-1D">Aguardando</p>
+        </div>
+
+    </div>
+
+</section>
+
+<section class="data-grid" id="futures">
+
+    <div class="panel">
+        <div class="eyebrow">DERIVATIVES DATA</div>
+        <h2>Dados de Futures</h2>
+
+        <div class="data-row">
+            <span>Open Interest</span>
+            <strong id="interestDetail">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Funding Rate</span>
+            <strong id="fundingDetail">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Long / Short Ratio</span>
+            <strong id="longShortRatio">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Volume de contratos</span>
+            <strong id="contractVolume">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Última atualização</span>
+            <strong id="futuresUpdate">--</strong>
+        </div>
+    </div>
+
+    <div class="panel" id="indicators">
+        <div class="eyebrow">TECHNICAL INDICATORS</div>
+        <h2>Indicadores técnicos</h2>
+
+        <div class="data-row">
+            <span>RSI 14</span>
+            <strong id="rsiValue">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Média móvel 9</span>
+            <strong id="ma9">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Média móvel 20</span>
+            <strong id="ma20">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Média móvel 50</span>
+            <strong id="ma50">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Média móvel 72</span>
+            <strong id="ma72">--</strong>
+        </div>
+
+        <div class="data-row">
+            <span>Bollinger Bands</span>
+            <strong id="bollingerValue">--</strong>
+        </div>
+    </div>
+
+</section>
+
+<section class="panel analysis-panel" id="analysis">
+
+    <div class="eyebrow">NEXORA INTELLIGENCE ENGINE</div>
+    <h2>Análise estatística</h2>
+
+    <div id="analysisContent">
+        <p>Aguardando dados do mercado para iniciar a análise.</p>
+    </div>
+
+    <div class="disclaimer">
+        Sistema de análise educacional e probabilística.
+        Projeções matemáticas não garantem movimentos futuros.
+        Não executa operações.
+    </div>
+
+</section>
+
+<section class="panel history-panel" id="history">
+
+    <div class="section-heading">
+        <div>
+            <div class="eyebrow">MARKET DATA RECORDS</div>
+            <h2>Histórico de candles</h2>
+        </div>
+    </div>
+
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    <th>Horário</th>
+                    <th>Abertura</th>
+                    <th>Máxima</th>
+                    <th>Mínima</th>
+                    <th>Fechamento</th>
+                    <th>Volume</th>
+                    <th>Classificação</th>
+                </tr>
+            </thead>
+
+            <tbody id="historyBody">
+                <tr>
+                    <td colspan="7">Aguardando dados...</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+</section>
+
+<footer>
+    <h2>NEXORA<span> AI</span></h2>
+    <p>Developed & Designed by Kenny Souza</p>
+    <small>INDEPENDENT MARKET INTELLIGENCE · FUTURES ENGINE</small>
 </footer>
 
 </main>
 
 <script src="script.js"></script>
+
 </body>
 </html>
